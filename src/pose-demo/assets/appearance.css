@@ -1,0 +1,61 @@
+:root[data-theme='light'] {
+  color-scheme: light;
+  --bg-primary: #eef3f9;
+  --bg-secondary: #f5f8fc;
+  --bg-card: #fff;
+  --bg-elevated: #e5eef8;
+  --bg-soft: rgba(63, 97, 140, 0.06);
+  --shell-rgb: 250 252 255;
+  --panel-rgb: 255 255 255;
+  --inset-rgb: 211 224 239;
+  --bg-panel-gradient: linear-gradient(155deg, #fff, #f7fafd);
+  --border-color: rgba(53, 83, 122, 0.18);
+  --border-strong: rgba(53, 83, 122, 0.3);
+  --text-primary: #18293f;
+  --text-secondary: #3b536e;
+  --text-muted: #516780;
+  --accent-primary: #006780;
+  --accent-secondary: #245ab9;
+  --accent-gradient: linear-gradient(135deg, #00748c, #2456bc);
+  --success: #146c4c;
+  --warning: #8b5a04;
+  --danger: #af2440;
+  --text-error: #9d2041;
+  --shadow-card: 0 10px 28px rgba(42, 66, 99, 0.08);
+}
+
+/* Scoped legacy surfaces that do not yet inherit the shared panel tokens. */
+:root[data-theme='light'] :is(.workspace-toolbar, .inspection-metric, .activity-panel, .toast-item) {
+  background: var(--bg-card);
+}
+
+:root[data-theme='light'] :is(
+  .workspace-mode-tabs, .scene-dim-switch, .right-tabs, .robot-select,
+  .access-metric, .algorithm-panel, .robot-configurations,
+  .runtime-settings input[readonly], .runtime-settings .topic-row,
+  .runtime-settings .task-card, .runtime-settings .log-console,
+  .mission-table th, .action-config, .dog-status-panel .metric-item,
+  .foot-card, .alert-actions, .sim-log-pre, .map-thumb
+) {
+  background: var(--bg-secondary);
+}
+
+/* A camera player keeps its media backdrop while empty and overlaid controls follow the theme. */
+:root[data-theme='light'] .camera-frame:not(:has(img, iframe)) {
+  background-color: var(--bg-secondary);
+}
+
+:root[data-theme='light'] :is(
+  .scene3d-offline-banner, .scene3d-hint.goal, .scene3d-hint.pose,
+  .scene3d-layer-bar, .scene3d-coords, .map-info, .map-overlay-feedback,
+  .thumb-meta, .view-info, .picker-hud, .picker-overlay, .editor-message
+) {
+  background: rgb(var(--panel-rgb) / 0.92);
+}
+
+:root[data-theme='light'] .map-overlay-hint.hint-pose { color: var(--warning); }
+:root[data-theme='light'] .map-overlay-hint.hint-goal { color: var(--accent-secondary); }
+:root[data-theme='light'] :is(.fb-value, .save-map-input, .modal-box .modal-title, .modal-box .modal-input) { color: var(--text-primary); }
+:root[data-theme='light'] :is(.fb-waiting, .save-map-label) { color: var(--text-secondary); }
+:root[data-theme='light'] :is(.save-map-input, .modal-box .modal-input) { background: var(--bg-secondary); }
+:root[data-theme='light'] .modal-box { background: var(--bg-card); }

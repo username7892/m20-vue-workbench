@@ -1,0 +1,187 @@
+:global(.inspection-tasks:has(> section.route-editor)) {
+  display: flex;
+  flex-direction: column;
+  padding-block-end: 16px;
+}
+
+.route-editor {
+  container: route-editor / inline-size;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.route-editor-header, .route-points-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.route-editor-header { flex-shrink: 0; margin-bottom: 16px; }
+.route-editor-header h2 { font-size: clamp(1.3rem, 2vw, 1.8rem); line-height: 1.2; }
+.route-editor-form { display: flex; flex: 1; flex-direction: column; gap: 14px; }
+
+.route-editor-basics {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.route-editor-basics, .route-point-config, .route-editor-points { padding: 14px; }
+.route-field { display: grid; gap: 5px; min-width: 0; color: var(--muted); font-size: .82rem; }
+.route-field :is(input, select), .route-point-name {
+  width: 100%;
+  min-width: 0;
+  min-height: 36px;
+  padding: 6px 9px;
+  border: 1px solid var(--field-line);
+  border-radius: 6px;
+  background: var(--inset);
+  color: var(--text);
+  font-size: .88rem;
+}
+
+.route-field input::placeholder { color: var(--subtle); }
+.route-catalog-note { grid-column: 1 / -1; color: var(--muted); font-size: .8rem; }
+
+.route-point-workspace {
+  display: grid;
+  flex: 1;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 3fr);
+  align-items: stretch;
+  gap: 14px;
+}
+
+.route-point-config {
+  container: point-config / inline-size;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 8px;
+}
+
+.route-point-config h3, .route-points-header h3 { margin: 0; font-size: 1rem; }
+.route-config-context { color: var(--muted); font-size: .8rem; overflow-wrap: anywhere; }
+.route-config-hint { display: block; font-size: .75rem; }
+.route-point-config .route-field :is(input, select) { min-height: 32px; }
+.route-obstacle-toggle.button { align-self: flex-start; flex-shrink: 0; max-width: 100%; margin-block-start: auto; white-space: normal; }
+.route-obstacle-toggle[aria-pressed='false'] { border-color: var(--danger-line); background: var(--danger-surface); color: var(--danger); }
+
+.route-editor-points {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+@container route-editor (width > 740px) {
+  .route-editor-form { --route-point-height: clamp(371px, 28dvh, 390px); }
+  .route-editor-form:not(:has(.route-point-workspace)) { padding-block-end: calc(var(--route-point-height) + 14px); }
+  .route-editor-form :deep(.route-map-picker) { flex: 1 0 auto; }
+  .route-editor-form :deep(.route-map-preview) { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; }
+  .route-editor-form :deep(.route-map-canvas) { height: auto; min-height: clamp(188px, 20dvh, 360px); }
+
+  .route-point-workspace { flex: none; min-height: var(--route-point-height); }
+  .route-point-config { gap: 5px; padding-block: 10px; }
+  .route-point-config .route-field {
+    grid-template-columns: 5em minmax(0, 1fr);
+    align-items: center;
+    gap: 8px;
+  }
+  .route-point-config .route-field select { min-height: 30px; padding-block: 4px; }
+  .route-editor-points { contain: size; }
+}
+
+.route-points-header { flex-shrink: 0; margin-bottom: 12px; }
+.route-points-header-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; margin-inline-start: auto; }
+.route-points-header span { color: var(--muted); font-size: .8rem; }
+.route-coordinate-fields {
+  display: grid;
+  flex-shrink: 0;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: end;
+  gap: 6px;
+}
+
+.route-coordinate-fields .route-field {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 2px;
+  font-size: .76rem;
+  line-height: 1.2;
+}
+.route-coordinate-fields .route-field input { min-height: 30px; padding-block: 4px; }
+.route-coordinate-actions { display: flex; grid-column: 1 / -1; gap: 6px; }
+.route-coordinate-actions .button { min-height: 30px; padding-inline: 6px; }
+
+@container point-config (min-width: 255px) {
+  .route-coordinate-fields { grid-template-columns: repeat(2, minmax(0, 1fr)) auto; }
+  .route-coordinate-actions { grid-column: auto; }
+}
+
+.route-primary.button { border-color: #3983b3; background: #1e64a8; color: #fff; }
+.route-primary.button:hover { border-color: #64b3e3; background: #1c73bf; }
+.route-error { margin-block: 7px; color: var(--danger); font-size: .83rem; }
+
+.route-points-scroll {
+  flex: 1;
+  min-height: 0;
+  padding: 3px;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  scrollbar-width: thin;
+}
+
+.route-point-list {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.route-point-list li {
+  display: grid;
+  grid-template-columns: max-content minmax(100px, 1fr) minmax(110px, 1fr) max-content;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 7px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--toolbar);
+}
+
+.route-point-list li.is-selected { border-color: var(--accent-line); background: var(--accent-fill); }
+.route-point-index {
+  display: grid;
+  place-items: center;
+  min-width: 23px;
+  min-height: 23px;
+  padding-inline: 3px;
+  border-radius: 12px;
+  background: var(--accent-fill);
+  color: var(--accent);
+  font: .75rem/1 var(--mono);
+}
+
+.route-point-details { display: grid; gap: 4px; min-width: 0; }
+.route-point-name { min-height: 31px; }
+.route-point-settings { color: var(--muted); font-size: .76rem; line-height: 1.45; overflow-wrap: anywhere; }
+.route-obstacle-off { color: var(--danger); font-size: .76rem; font-weight: 650; }
+.route-point-location { color: var(--muted); font: .78rem/1.4 var(--mono); overflow-wrap: anywhere; }
+.route-point-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.route-point-remove.button { color: var(--danger); }
+
+@container route-editor (max-width: 740px) {
+  .route-point-workspace { grid-template-columns: minmax(0, 1fr); }
+  .route-points-scroll { max-height: clamp(220px, 50dvh, 420px); }
+}
+
+@container route-editor (max-width: 560px) {
+  .route-editor-header, .route-points-header { flex-wrap: wrap; }
+  .route-editor-basics { grid-template-columns: minmax(0, 1fr); }
+  .route-point-list li { grid-template-columns: max-content minmax(0, 1fr); }
+  .route-point-location, .route-point-actions { grid-column: 2; }
+}
