@@ -34,7 +34,7 @@ function fabricator(ctx, xy, x, z, high, hue) {
   ctx.fill();
 }
 
-export function renderWorkshop(canvas, seconds, rear = false) {
+export function renderWorkshop(canvas, seconds, rear = false, showOverlay = true) {
   if (canvas.width !== FRAME_W || canvas.height !== FRAME_H) {
     canvas.width = FRAME_W;
     canvas.height = FRAME_H;
@@ -113,6 +113,7 @@ export function renderWorkshop(canvas, seconds, rear = false) {
   ctx.fillStyle = glow;
   ctx.fillRect(0, 0, width, height);
 
+  if (!showOverlay) return;
   ctx.fillStyle = 'rgba(6,13,19,.61)';
   ctx.fillRect(24, 21, 187, 35);
   ctx.fillStyle = '#ecf3f2';

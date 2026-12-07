@@ -88,6 +88,41 @@ export function mapAppearance(value) {
   return value === 'light' ? light : dark
 }
 
+function occupancyScenePalette({ plan, cloud }, occupancy) {
+  return {
+    ...plan,
+    ...occupancy,
+    backdrop: cloud.background,
+    slab: cloud.background,
+    boundary: `${cloud.plan}52`,
+    gridMajor: `${cloud.gridMajor}7a`,
+    gridMinor: `${cloud.gridMinor}57`,
+    obstacleEdge: cloud.plan,
+    archivedOccupied: cloud.high,
+    projection: cloud.middle,
+    scale: cloud.plan,
+    route: cloud.route,
+    routeLight: cloud.route,
+    robot: cloud.robot,
+    robotFill: cloud.markerFill,
+    nodeFill: cloud.markerFill,
+    draft: cloud.draft,
+    scanLine: `${cloud.scanLine}2b`,
+    scanHit: cloud.scanHit,
+  }
+}
+
+const darkOccupancyScene = occupancyScenePalette(dark, {
+  floorStart: '#2a4055', floorEnd: '#203346', archivedFree: '#34495e', archivedUnknown: '#142131',
+})
+const lightOccupancyScene = occupancyScenePalette(light, {
+  floorStart: '#e9eff5', floorEnd: '#dbe5ef', archivedFree: '#fafcfe', archivedUnknown: '#dbe5f0',
+})
+
+export function occupancyAppearance(value) {
+  return value === 'light' ? lightOccupancyScene : darkOccupancyScene
+}
+
 const poseDemoStops = {
   dark: ['#3972d8', '#41d8c0', '#f4cd78'],
   light: ['#2346a3', '#087d78', '#975413'],

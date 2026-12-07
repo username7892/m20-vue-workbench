@@ -4,6 +4,7 @@ import { ChevronDown, Plus, X } from 'lucide-vue-next'
 import InspectionRouteEditor from './InspectionRouteEditor.vue'
 
 const props = defineProps({
+  taskStore: { type: Object, required: true },
   robots: { type: Array, required: true },
   maps: { type: Array, required: true },
   appearance: { type: String, default: 'dark' },
@@ -15,7 +16,6 @@ const props = defineProps({
 })
 const emit = defineEmits(['open-route', 'close-route'])
 
-const storageKey = 'm20-inspection-tasks-v1'
 const statuses = [
   ['all', '全部任务'], ['pending', '待执行'], ['running', '执行中'],
   ['paused', '已暂停'], ['completed', '已完成'], ['terminated', '已终止'],
@@ -26,14 +26,13 @@ const dateFormat = new Intl.DateTimeFormat('zh-CN', {
   month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
 })
 
-const tasks = ref(loadTasks())
+const { tasks, storageError, persist } = props.taskStore
 const search = ref('')
 const statusFilter = ref('all')
 const robotFilter = ref('')
 const dialog = ref(null)
 const dialogMode = ref('')
 const selectedId = ref('')
-const storageError = ref('')
 let timer = 0
 
 const robotNames = computed(() => Object.fromEntries(props.robots.map(robot => [robot.id, robot.name])))
@@ -64,29 +63,6 @@ const runBlock = computed(() => {
   if (runningTask.value && runningTask.value.id !== selectedId.value) return '已有其他任务执行中。'
   return ''
 })
-
-function loadTasks() {
-  try {
-    const saved = JSON.parse(localStorage.getItem(storageKey) || 'null')
-    if (Array.isArray(saved)) {
-      return saved.map(task => task.status === 'running' ? { ...task, status: 'paused' } : task)
-    }
-  } catch { /* 首次访问或缓存不可读时使用演示任务。 */ }
-  return [{
-    id: 'power-room-demo', name: '配电房例行巡检（演示）', description: '演示配电房选点和采集动作配置。',
-    robotId: 'indoor', scene: '配电房演示场景', points: ['进线柜', '配电柜'], actions: ['拍照', '热成像'],
-    rounds: 1, dwell: 8, failure: '停止任务', status: 'pending', completed: 0, updated: Date.now(),
-  }]
-}
-
-function persist() {
-  try {
-    localStorage.setItem(storageKey, JSON.stringify(tasks.value))
-    storageError.value = ''
-  } catch {
-    storageError.value = '浏览器无法保存任务。刷新页面后，本次改动可能丢失。'
-  }
-}
 
 function clearFilters() {
   search.value = ''

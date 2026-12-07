@@ -14,12 +14,13 @@ const props = defineProps({
   mapping: Boolean,
   navigationDisabled: Boolean,
   archivePreview: Boolean,
+  poseMapReady: Boolean,
   keyboardEnabled: Boolean,
   emergency: Boolean,
 })
 
 const emit = defineEmits([
-  'map-change', 'route-change', 'pick-pose', 'confirm-pose', 'start-route', 'stop-route',
+  'map-change', 'route-change', 'configure-routes', 'pick-pose', 'confirm-pose', 'start-route', 'stop-route',
   'start-map', 'save-map', 'move', 'release',
 ])
 
@@ -49,10 +50,10 @@ const editableSelector = 'input, select, textarea, [contenteditable]:not([conten
 const workLocked = computed(() => props.running || props.mapping)
 const archivedMaps = computed(() => props.maps.filter(map => map.archived))
 const demonstrationMaps = computed(() => props.maps.filter(map => !map.archived))
-const canPick = computed(() => Boolean(props.mapId) && !workLocked.value && !props.archivePreview)
+const canPick = computed(() => Boolean(props.mapId) && !workLocked.value && (props.poseMapReady || props.picking))
 const validCandidate = computed(() => Boolean(props.candidate
   && [props.candidate.x, props.candidate.y, props.candidate.yaw].every(Number.isFinite)))
-const canConfirm = computed(() => props.connected && !props.emergency && canPick.value && validCandidate.value)
+const canConfirm = computed(() => (props.archivePreview || props.connected) && !props.emergency && canPick.value && validCandidate.value)
 const canStartRoute = computed(() => props.connected && props.localized && Boolean(props.mapId && props.routeId)
   && !workLocked.value && !props.picking && !props.emergency && !props.navigationDisabled && !props.archivePreview)
 const canStartMapping = computed(() => props.connected && !props.emergency && !workLocked.value && !props.archivePreview)
@@ -62,12 +63,18 @@ const canUseWasd = computed(() => props.keyboardEnabled && tab.value === 'manual
 const format = (value) => value.toFixed(2)
 
 const navigationHint = computed(() => {
-  if (props.archivePreview) return '已选中归档地图，可切换二维栅格和三维点云预览。'
+  if (props.archivePreview) {
+    if (!props.poseMapReady && !props.picking) return '当前视图的地图可用后即可点选。'
+    if (props.picking) return '在地图上按下选坐标，拖动设定朝向。'
+    if (props.routes.length) return '选择巡检路线后，可在二维栅格或三维点云中预览。'
+    return props.localized ? '' : '可在归档地图上点选并确认预览位姿。'
+  }
   if (props.emergency) return '急停已启用。解除后可启动巡检。'
   if (props.running) return '正在执行巡检路线。'
   if (!props.connected) return '连接设备后可确认位姿和启动导航。'
   if (props.mapping) return '保存建图后可启动导航。'
   if (!props.localized || props.picking) return '在地图上选择位置和朝向，再确认位姿。'
+  if (!props.routes.length) return '请先配置当前地图的巡检路线。'
   if (!props.routeId) return '请选择与当前地图对应的巡检路线。'
   if (props.navigationDisabled) return '当前路线或地图暂不可用于导航。'
   return ''
@@ -246,7 +253,7 @@ onBeforeUnmount(() => {
         <section class="deck-block" aria-label="重定位">
           <div class="block-head">
             <h3>重定位</h3>
-            <span class="deck-status" :class="{ 'is-ready': localized && !picking }">{{ archivePreview ? '归档预览' : picking ? '地图点选中' : localized ? '已定位' : '待定位' }}</span>
+            <span class="deck-status" :class="{ 'is-ready': localized && !picking }">{{ picking ? '地图点选中' : archivePreview ? (localized ? '已确认预览位姿' : '归档预览') : localized ? '已定位' : '待定位' }}</span>
           </div>
           <dl v-if="validCandidate" class="pose-grid">
             <div><dt>X（m）</dt><dd>{{ format(candidate.x) }}</dd></div>
@@ -261,12 +268,17 @@ onBeforeUnmount(() => {
           </div>
         </section>
 
-        <label>选择巡检路线
-          <select :value="routeId" :disabled="workLocked || !routes.length" @change="emit('route-change', $event.target.value)">
-            <option value="" disabled>{{ routes.length ? '请选择巡检路线' : '暂无匹配路线' }}</option>
+        <div class="deck-route-field">
+          <div class="deck-route-heading">
+            <label :for="`${deckId}-route`">选择巡检路线</label>
+            <button type="button" class="deck-btn deck-route-configure" @click="emit('configure-routes')">配置巡检路线</button>
+          </div>
+          <select :id="`${deckId}-route`" :value="routeId" :disabled="workLocked || !routes.length"
+            @change="emit('route-change', $event.target.value)">
+            <option value="" disabled>{{ routes.length ? '请选择巡检路线' : '请先配置巡检路线' }}</option>
             <option v-for="item in routes" :key="item.id" :value="item.id">{{ item.label }}</option>
           </select>
-        </label>
+        </div>
       </div>
 
       <button v-if="running" type="button" class="deck-btn deck-stop" @click="emit('stop-route')">停止巡检</button>
@@ -419,6 +431,8 @@ onBeforeUnmount(() => {
   font-size: 13px;
 }
 .control-deck select:disabled, .control-deck input:disabled { opacity: 0.65; }
+.deck-route-field { display: grid; min-width: 0; gap: 5px; }
+.deck-route-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 8px; }
 .deck-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 .deck-btn {
   min-width: 0;
@@ -434,6 +448,14 @@ onBeforeUnmount(() => {
   cursor: pointer;
 }
 .deck-btn:not(:disabled):hover { background: var(--surface-hover); }
+.deck-btn.deck-route-configure {
+  min-height: 26px;
+  margin-inline-start: auto;
+  padding: 3px 6px;
+  border-color: var(--accent-line);
+  color: var(--deck-accent);
+  white-space: nowrap;
+}
 .deck-btn[aria-pressed=true], .deck-btn[aria-pressed=true]:hover {
   border-color: var(--deck-accent);
   color: var(--deck-accent);

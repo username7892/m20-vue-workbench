@@ -1,5 +1,5 @@
 import { generateScene, mapToWorld, simulateScan, worldToMap } from './generateScene.js'
-import { mapAppearance } from './mapAppearance.js'
+import { mapAppearance, occupancyAppearance } from './mapAppearance.js'
 import { archivedCells, archivedRasterCanvas } from './archivedRaster.js'
 import { rasterCanvas, simulatedRasterCanvas } from './rasterCanvas.js'
 
@@ -57,7 +57,7 @@ function projectionTexture(projection, clean, palette) {
   return texture
 }
 
-export function createOccupancyRenderer(canvas, callbacks) {
+export function createOccupancyRenderer(canvas, callbacks, { smoothFollow = false, sceneStyle = false } = {}) {
   const context = canvas.getContext('2d')
   if (!context) throw new Error('Canvas 2D unavailable')
   const controller = new AbortController()
@@ -71,13 +71,17 @@ export function createOccupancyRenderer(canvas, callbacks) {
   let projectionData = null
   let pointsRaster = null
   let occupancyRaster = null
-  let palette = mapAppearance('dark').plan
+  const paletteFor = sceneStyle ? occupancyAppearance : value => mapAppearance(value).plan
+  let palette = paletteFor('dark')
   let layers = defaultLayers
   let route = []
   let pose = null
+  let draftPose = null
   let following = false
+  let followTime = null
   let picking = false
   let pointPicking = false
+  let pointAdjusting = false
   let gesture = null
   let pendingPointer = null
   let reportedCursor = null
@@ -145,15 +149,16 @@ export function createOccupancyRenderer(canvas, callbacks) {
 
     const meters = interval(45 / p.scale)
     const length = meters * p.scale
-    const right = view.width - 20
-    const bottom = view.height - 16
+    const left = sceneStyle ? 14 : view.width - length - 20
+    const right = left + length
+    const y = sceneStyle ? 28 : view.height - 16
     context.strokeStyle = palette.scale
-    polyline([{ x: right - length, y: bottom - 5 }, { x: right - length, y: bottom },
-      { x: right, y: bottom }, { x: right, y: bottom - 5 }])
+    polyline([{ x: left, y: y - 5 }, { x: left, y },
+      { x: right, y }, { x: right, y: y - 5 }])
     context.textAlign = 'center'
     context.fillStyle = palette.scale
     context.font = '11px ui-monospace, monospace'
-    context.fillText(`${Number(meters.toPrecision(2))} m`, right - length / 2, bottom - 7)
+    context.fillText(`${Number(meters.toPrecision(2))} m`, left + length / 2, y - 7)
   }
 
   function drawScene(p) {
@@ -171,12 +176,28 @@ export function createOccupancyRenderer(canvas, callbacks) {
     drawGrid(p)
   }
 
+  function routeScreenPoints() {
+    return route.filter(point => Number.isFinite(point?.x) && Number.isFinite(point?.y)).map((point, index) => {
+      const local = worldToMap(map, point.x, point.y)
+      return { ...screenFromLocal(local.x, local.y), routeIndex: point.routeIndex ?? index + 1, selected: point.selected }
+    })
+  }
+
+  function nearestRouteIndex(pixel) {
+    let distanceLimit = 13
+    let routeIndex = null
+    for (const point of routeScreenPoints()) {
+      const distance = Math.hypot(point.x - pixel.x, point.y - pixel.y)
+      if (distance >= distanceLimit) continue
+      distanceLimit = distance
+      routeIndex = point.routeIndex
+    }
+    return routeIndex
+  }
+
   function drawRoute() {
     if (!(layers.route || layers.target) || !route.length) return
-    const points = route.filter(point => Number.isFinite(point.x) && Number.isFinite(point.y)).map(point => {
-      const local = worldToMap(map, point.x, point.y)
-      return screenFromLocal(local.x, local.y)
-    })
+    const points = routeScreenPoints()
     if (!points.length) return
     context.save()
     if (layers.route) {
@@ -190,15 +211,18 @@ export function createOccupancyRenderer(canvas, callbacks) {
       context.textAlign = 'center'
       context.textBaseline = 'middle'
       for (const [index, point] of points.entries()) {
+        const adjusting = pointAdjusting && point.selected
         const loop = index > 0 && index === points.length - 1 && point.x === points[0].x && point.y === points[0].y
-        if (loop) continue
+        if (loop && !adjusting) continue
         context.beginPath()
-        context.arc(point.x, point.y, 7.5, 0, Math.PI * 2)
+        context.arc(point.x, point.y, adjusting ? 10 : 7.5, 0, Math.PI * 2)
         context.fillStyle = palette.nodeFill
         context.fill()
+        context.strokeStyle = adjusting ? palette.draft : palette.route
+        context.lineWidth = adjusting ? 3 : 2
         context.stroke()
-        context.fillStyle = palette.routeLight
-        context.fillText(index + 1, point.x, point.y + .3)
+        context.fillStyle = adjusting ? palette.draft : palette.routeLight
+        context.fillText(point.routeIndex, point.x, point.y + .3)
       }
     }
     if (layers.target) {
@@ -231,14 +255,15 @@ export function createOccupancyRenderer(canvas, callbacks) {
     context.save()
     context.translate(point.x, point.y)
     context.rotate((map.originYaw ?? 0) - (value.yaw ?? 0))
+    const markerColor = draft ? palette.draft : palette.robot
     context.fillStyle = palette.robotFill
-    context.strokeStyle = draft ? palette.draft : palette.routeLight
+    context.strokeStyle = markerColor ?? palette.routeLight
     context.lineWidth = 2
     context.beginPath()
     context.arc(0, 0, 11, 0, Math.PI * 2)
     context.fill()
     context.stroke()
-    context.fillStyle = draft ? palette.draft : palette.route
+    context.fillStyle = markerColor ?? palette.route
     context.beginPath()
     context.moveTo(16, 0)
     context.lineTo(-6.5, -6.7)
@@ -251,12 +276,12 @@ export function createOccupancyRenderer(canvas, callbacks) {
 
   function draw() {
     if (view.width < 1 || view.height < 1) return
-    if (!backdrop) {
+    if (!sceneStyle && !backdrop) {
       backdrop = context.createRadialGradient(view.width * .52, view.height * .45, 8, view.width * .52, view.height * .45, view.width * .67)
       backdrop.addColorStop(0, palette.glow)
       backdrop.addColorStop(1, palette.backdrop)
     }
-    context.fillStyle = backdrop
+    context.fillStyle = sceneStyle ? palette.backdrop : backdrop
     context.fillRect(0, 0, view.width, view.height)
     if (!map) return
     const projected = projection()
@@ -264,13 +289,14 @@ export function createOccupancyRenderer(canvas, callbacks) {
     drawScan()
     drawRoute()
     if (layers.robot) drawPose(pose)
-    if (gesture?.kind === 'pose') drawPose(gesture.pose, true)
+    if (picking) drawPose(gesture?.kind === 'pose' ? gesture.pose : draftPose, true)
   }
 
-  function frame() {
+  function frame(now) {
     animation = 0
     const pixel = consumePointer()
-    if (needsPaint) {
+    const followMoved = smoothFollow && updateFollow(now)
+    if (needsPaint || followMoved) {
       needsPaint = false
       draw()
     }
@@ -286,17 +312,34 @@ export function createOccupancyRenderer(canvas, callbacks) {
     scheduleFrame()
   }
 
-  function updateFollow() {
-    if (!map || !pose || !following) return
+  function updateFollow(now) {
+    if (!map || !pose || !following) return false
+    if (smoothFollow && (now === undefined || view.width < 1 || view.height < 1)) return false
     const local = worldToMap(map, pose.x, pose.y)
     const scale = projection().scale
-    view.offsetX = (map.width / 2 - local.x) * scale
-    view.offsetY = (local.y - map.height / 2) * scale
+    const targetX = (map.width / 2 - local.x) * scale
+    const targetY = (local.y - map.height / 2) * scale
+    const dx = targetX - view.offsetX
+    const dy = targetY - view.offsetY
+    if (smoothFollow && Math.hypot(dx, dy) > .15) {
+      const elapsed = followTime === null ? 1000 / 60 : Math.min(now - followTime, 50)
+      const fraction = 1 - Math.exp(-elapsed / 100)
+      view.offsetX += dx * fraction
+      view.offsetY += dy * fraction
+      followTime = now
+      scheduleFrame()
+    } else {
+      view.offsetX = targetX
+      view.offsetY = targetY
+      followTime = null
+    }
+    return dx !== 0 || dy !== 0
   }
 
   function setFollowing(value) {
     if (following === value) return
     following = value
+    followTime = null
     callbacks.following(value)
   }
 
@@ -368,8 +411,8 @@ export function createOccupancyRenderer(canvas, callbacks) {
   function trackGestureMovement(event) {
     if (gesture.kind === 'pan' ||
       Math.hypot(event.clientX - gesture.startClientX, event.clientY - gesture.startClientY) <= 4) return
-    if (gesture.kind === 'point') gesture.kind = 'pan'
-    else gesture.heading = event
+    if (gesture.kind === 'pose') gesture.heading = event
+    else gesture.kind = 'pan'
   }
 
   function applyPointer(event) {
@@ -415,11 +458,14 @@ export function createOccupancyRenderer(canvas, callbacks) {
     if (picking && event.button === 0 && !event.altKey) {
       const selected = worldFromScreen(start)
       if (!selected.within) return
-      gesture = { ...initial, kind: 'pose', pose: { ...selected.world, yaw: pose?.yaw ?? 0 } }
+      gesture = { ...initial, kind: 'pose', pose: { ...selected.world, yaw: draftPose?.yaw ?? pose?.yaw ?? 0 } }
       schedule()
     } else {
       setFollowing(false)
-      gesture = { ...initial, kind: pointPicking && event.button === 0 && !event.altKey ? 'point' : 'pan' }
+      let kind = 'pan'
+      if (pointAdjusting && event.button === 2 && !event.altKey) kind = 'point-adjust'
+      else if (pointPicking && !pointAdjusting && event.button === 0 && !event.altKey) kind = 'point'
+      gesture = { ...initial, kind }
     }
     pendingPointer = null
     canvas.setPointerCapture(event.pointerId)
@@ -448,6 +494,10 @@ export function createOccupancyRenderer(canvas, callbacks) {
           const selected = worldFromScreen(start)
           if (selected.within) callbacks.pointPicked?.(selected.world)
         }
+        if (kind === 'point-adjust') {
+          const { world, within } = worldFromScreen(start)
+          callbacks.pointRightPicked?.({ ...world, within, routeIndex: within ? nearestRouteIndex(start) : null })
+        }
       } else {
         consumePointer()
         reportCursor(null)
@@ -460,6 +510,7 @@ export function createOccupancyRenderer(canvas, callbacks) {
   canvas.addEventListener('contextmenu', event => event.preventDefault(), pointerOptions)
   canvas.addEventListener('wheel', event => {
     event.preventDefault()
+    if (gesture?.kind === 'pose') return
     const pixel = consumePointer()
     const delta = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? view.height : 1)
     zoom(Math.exp(-.0013 * delta), cursor(event))
@@ -519,6 +570,10 @@ export function createOccupancyRenderer(canvas, callbacks) {
       updateFollow()
       schedule()
     },
+    setDraftPose(value) {
+      draftPose = value
+      schedule()
+    },
     setRoute(value) {
       route = value
       schedule()
@@ -530,7 +585,7 @@ export function createOccupancyRenderer(canvas, callbacks) {
       schedule()
     },
     setAppearance(value) {
-      const current = mapAppearance(value).plan
+      const current = paletteFor(value)
       if (palette === current) return
       palette = current
       backdrop = null
@@ -551,8 +606,15 @@ export function createOccupancyRenderer(canvas, callbacks) {
       if (value) setFollowing(false)
       schedule()
     },
+    setPointAdjusting(value) {
+      if (pointAdjusting === value) return
+      pointAdjusting = value
+      clearGesture()
+      if (value) setFollowing(false)
+      schedule()
+    },
     follow() {
-      setFollowing(!following && Boolean(map && pose) && !picking && !pointPicking)
+      setFollowing(!following && Boolean(map && pose) && !picking && !pointPicking && !pointAdjusting)
       updateFollow()
       schedule()
       return following

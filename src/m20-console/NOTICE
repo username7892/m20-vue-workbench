@@ -1,0 +1,8 @@
+M20 Pro Inspection Demo
+
+This product includes source derived from m20-android-sdk,
+Copyright 2026 Hangzhou Yunshenchu Technology Co., Ltd.,
+licensed under the Apache License, Version 2.0.
+
+Modified portions add server-side navigation commands, tests, and integration
+for the shipyard inspection demonstration.

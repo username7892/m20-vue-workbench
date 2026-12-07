@@ -1,7 +1,7 @@
 <template>
-  <div class="card map-card">
-    <div class="card-header map-header">
-      <div class="map-title">
+  <div class="card map-card" :class="{ 'map-card--compact': compact }">
+    <div v-if="!compact || (viewControls && hasMap)" class="map-header" :class="{ 'card-header': !compact }">
+      <div v-if="!compact" class="map-title">
         <UiIcon name="map" :size="19" />
         <div>
           <span>{{ usesMapPose ? 'MAP / POSE' : 'SLAM / NAV2' }}</span>
@@ -9,8 +9,8 @@
         </div>
       </div>
       <div class="header-right">
-        <span class="map-live" :class="{ active: connected && !usesMapPose && !statusLabel }"><i></i>{{ statusLabel || (usesMapPose ? '离线演示' : connected ? '实时' : '离线') }}</span>
-        <span v-if="isNavigating" class="nav-status-mini">导航中</span>
+        <span v-if="!compact" class="map-live" :class="{ active: connected && !usesMapPose && !statusLabel }"><i></i>{{ statusLabel || (usesMapPose ? '离线演示' : connected ? '实时' : '离线') }}</span>
+        <span v-if="!compact && isNavigating" class="nav-status-mini">导航中</span>
         <div v-if="viewControls && hasMap" class="map-view-switch" role="group" aria-label="二维地图视角">
           <button
             type="button"
@@ -21,18 +21,18 @@
           >跟随</button>
           <button type="button" :aria-pressed="viewMode === 'free'" @click="selectViewMode('free')">自由</button>
         </div>
-        <button v-if="manualActions && isNavigating" class="btn-mini btn-mini-pose" :class="{ active: isSettingPose }" @click="togglePoseMode">
+        <button v-if="!compact && manualActions && isNavigating" class="btn-mini btn-mini-pose" :class="{ active: isSettingPose }" @click="togglePoseMode">
           <UiIcon name="crosshair" :size="13" />初始定位
         </button>
-        <button v-if="manualActions && isMapping" class="btn-mini btn-mini-save" @click="openSaveDialog" :disabled="isSaving">
+        <button v-if="!compact && manualActions && isMapping" class="btn-mini btn-mini-save" @click="openSaveDialog" :disabled="isSaving">
           <UiIcon name="save" :size="13" />{{ isSaving ? '保存中…' : '保存地图' }}
         </button>
-        <button v-if="hasMap" class="btn-mini" @click="resetView">
+        <button v-if="!compact && hasMap" class="btn-mini" @click="resetView">
           <UiIcon name="refresh" :size="13" />重置视图
         </button>
       </div>
     </div>
-    <div class="card-body">
+    <div class="card-body" :style="compact ? { opacity: contentOpacity } : undefined">
       <div 
         v-if="shouldShowCanvas" 
         class="map-canvas-container"
@@ -50,7 +50,7 @@
         :style="{ cursor: isSettingPose || (manualActions && (isNavigating || multiPointMode)) ? 'crosshair' : (isDragging ? 'grabbing' : 'grab') }"
       >
         <canvas ref="mapCanvasRef" />
-        <div class="map-info">
+        <div v-if="!compact" class="map-info">
           <span v-if="mapInfo">{{ mapInfo.width }} × {{ mapInfo.height }} | 缩放: {{ (scale * 100).toFixed(0) }}%</span>
           <span v-else>无地图模式 | 缩放: {{ (scale * 100).toFixed(0) }}%</span>
         </div>
@@ -134,6 +134,8 @@ import UiIcon from './UiIcon.vue'
 
 const props = defineProps({
   connected: Boolean,
+  compact: Boolean,
+  contentOpacity: { type: Number, default: 1 },
   viewControls: Boolean,
   statusLabel: { type: String, default: '' },
   mapData: Object,
@@ -273,12 +275,15 @@ const mapInfo = ref(null)
 // 离屏 Canvas，用于存储渲染好的地图图像
 let offscreenCanvas = null
 let mapFitPending = true
+let viewAdjusted = false
 
 // 视图变换状态
 const scale = ref(1.0)
+const minScale = computed(() => props.compact ? 0.01 : 0.1)
 const offsetX = ref(0)
 const offsetY = ref(0)
 const viewMode = ref('free')
+let frameFollowRoute = false
 
 // 机器人与雷达状态
 const rosPose = ref(null)
@@ -385,6 +390,24 @@ function worldToPixel(wx, wy) {
   }
 }
 
+const routePoints = computed(() => props.inspectionRoute?.points)
+const routeBounds = computed(() => {
+  if (!Array.isArray(routePoints.value)) return null
+  let left = Infinity
+  let right = -Infinity
+  let top = Infinity
+  let bottom = -Infinity
+  for (const point of routePoints.value) {
+    if (!Number.isFinite(point?.x) || !Number.isFinite(point.y)) continue
+    const { x, y } = worldToPixel(point.x, point.y)
+    left = Math.min(left, x)
+    right = Math.max(right, x)
+    top = Math.min(top, y)
+    bottom = Math.max(bottom, y)
+  }
+  return right > left || bottom > top ? { left, right, top, bottom } : null
+})
+
 function pointerToWorld(event, bounded = false) {
   const pointer = event.changedTouches?.[0] || event
   const rect = containerRef.value.getBoundingClientRect()
@@ -402,15 +425,63 @@ function pointerToWorld(event, bounded = false) {
   }
 }
 
-let isDrawPending = false
+let drawFrame = null
+let lastFollowFrame = null
+
 function requestDraw() {
-  if (!isDrawPending) {
-    isDrawPending = true
-    requestAnimationFrame(() => {
-      draw()
-      isDrawPending = false
-    })
+  if (drawFrame !== null) return
+  drawFrame = requestAnimationFrame((frameTime) => {
+    drawFrame = null
+    draw(frameTime)
+  })
+}
+
+function fitFollowRoute(canvas, robot) {
+  const bounds = routeBounds.value
+  if (!bounds) return null
+  const left = Math.min(bounds.left, robot.x)
+  const right = Math.max(bounds.right, robot.x)
+  const top = Math.min(bounds.top, robot.y)
+  const bottom = Math.max(bounds.bottom, robot.y)
+  const margin = 12
+  const controlsInset = 46
+  const width = canvas.width - 2 * margin
+  const height = canvas.height - controlsInset - margin
+  if (width <= 0 || height <= 0) return null
+  const fittedScale = Math.min(width / (right - left), height / (bottom - top))
+  const zoom = Math.max(minScale.value, Math.min(20, fittedScale * 0.84))
+  // Keep the route in view when the robot moves close to either end.
+  return {
+    zoom,
+    x: Math.min(canvas.width - margin - right * zoom, Math.max(margin - left * zoom, canvas.width / 2 - robot.x * zoom)),
+    y: Math.min(canvas.height - margin - bottom * zoom, Math.max(controlsInset - top * zoom, controlsInset + height / 2 - robot.y * zoom)),
   }
+}
+
+function updateFollowView(canvas, frameTime) {
+  const robot = worldToPixel(robotPose.value.x, robotPose.value.y)
+  const framing = frameFollowRoute ? fitFollowRoute(canvas, robot) : null
+  const targetScale = framing?.zoom ?? scale.value
+  const targetX = framing?.x ?? (canvas.width / 2 - robot.x * scale.value)
+  const targetY = framing?.y ?? (canvas.height / 2 - robot.y * scale.value)
+  const dx = targetX - offsetX.value
+  const dy = targetY - offsetY.value
+  const zoomDelta = targetScale - scale.value
+  if (framing) viewAdjusted = true
+  if (props.compact && (Math.hypot(dx, dy) > 0.15 || Math.abs(zoomDelta) > targetScale * 0.001)) {
+    const elapsed = lastFollowFrame === null ? 16 : Math.max(0, Math.min(32, frameTime - lastFollowFrame))
+    const blend = 1 - Math.exp(-elapsed / 100)
+    offsetX.value += dx * blend
+    offsetY.value += dy * blend
+    scale.value += zoomDelta * blend
+    lastFollowFrame = frameTime
+    requestDraw()
+    return
+  }
+  lastFollowFrame = null
+  offsetX.value = targetX
+  offsetY.value = targetY
+  scale.value = targetScale
 }
 
 function drawGoalMarker(ctx, waypoint, index, color) {
@@ -438,18 +509,18 @@ function drawGoalMarker(ctx, waypoint, index, color) {
 /**
  * 绘图逻辑
  */
-function draw() {
+function draw(frameTime = performance.now()) {
   const canvas = mapCanvasRef.value
   const container = containerRef.value
-  if (!canvas || !container?.clientWidth || !container.clientHeight) return
+  if (!canvas || !container?.clientWidth || !container.clientHeight) {
+    lastFollowFrame = null
+    return
+  }
 
   if (canvas.width !== container.clientWidth) canvas.width = container.clientWidth
   if (canvas.height !== container.clientHeight) canvas.height = container.clientHeight
-  if (followingRobot.value) {
-    const point = worldToPixel(robotPose.value.x, robotPose.value.y)
-    offsetX.value = canvas.width / 2 - point.x * scale.value
-    offsetY.value = canvas.height / 2 - point.y * scale.value
-  }
+  if (followingRobot.value) updateFollowView(canvas, frameTime)
+  else lastFollowFrame = null
   const ctx = canvas.getContext('2d')
   ctx.clearRect(0, 0, canvas.width, canvas.height)
 
@@ -460,7 +531,7 @@ function draw() {
   ctx.save()
   ctx.translate(offsetX.value, offsetY.value)
   ctx.scale(scale.value, scale.value)
-  ctx.imageSmoothingEnabled = false 
+  ctx.imageSmoothingEnabled = props.compact && followingRobot.value
   
   // 1. 画地图 (如果有)
   if (isMapVisible) {
@@ -492,7 +563,8 @@ function draw() {
   if (props.inspectionRoute) {
     drawInspectionRoute2D(ctx, props.inspectionRoute, worldToPixel, scale.value, {
       showPath: props.layers.path !== false,
-      showPoints: props.layers.goal !== false
+      showPoints: props.layers.goal !== false,
+      compact: props.compact
     })
   }
 
@@ -765,9 +837,9 @@ function autoFit() {
   const mh = offscreenCanvas.height
   if (cw === 0 || ch === 0) return false
 
-  const padding = 40
+  const padding = props.compact ? 12 : 40
   const fittedScale = Math.min((cw - padding) / mw, (ch - padding) / mh)
-  const s = Math.max(0.1, Math.min(20, fittedScale))
+  const s = Math.max(minScale.value, Math.min(20, fittedScale))
   scale.value = s
   offsetX.value = (cw - mw * s) / 2
   offsetY.value = (ch - mh * s) / 2
@@ -777,20 +849,28 @@ function autoFit() {
 }
 
 function resetView() {
+  viewAdjusted = false
   mapFitPending = true
   autoFit()
 }
 
 function selectViewMode(mode) {
   viewMode.value = mode
+  frameFollowRoute = props.compact && mode === 'follow'
   requestDraw()
 }
 
 function zoomAt(newScale, x, y) {
-  if (!followingRobot.value) {
+  if (newScale !== scale.value) {
+    viewAdjusted = true
+    frameFollowRoute = false
+  }
+  if (!followingRobot.value || props.compact) {
+    const focusX = followingRobot.value ? containerRef.value.clientWidth / 2 : x
+    const focusY = followingRobot.value ? containerRef.value.clientHeight / 2 : y
     const multiplier = newScale / scale.value
-    offsetX.value = x - (x - offsetX.value) * multiplier
-    offsetY.value = y - (y - offsetY.value) * multiplier
+    offsetX.value = focusX - (focusX - offsetX.value) * multiplier
+    offsetY.value = focusY - (focusY - offsetY.value) * multiplier
   }
   scale.value = newScale
   requestDraw()
@@ -801,7 +881,7 @@ function onWheel(e) {
   const zoomSpeed = 0.1
   const oldScale = scale.value
   const delta = -Math.sign(e.deltaY)
-  const newScale = Math.max(0.1, Math.min(20, oldScale * (1 + delta * zoomSpeed)))
+  const newScale = Math.max(minScale.value, Math.min(20, oldScale * (1 + delta * zoomSpeed)))
   
   // 获取鼠标在 Canvas 上的相对坐标
   const rect = containerRef.value.getBoundingClientRect()
@@ -833,7 +913,10 @@ function onMouseMove(e) {
   if (!isDragging) return
   const dx = e.clientX - lastMouseX
   const dy = e.clientY - lastMouseY
-  if ((dx || dy) && viewMode.value === 'follow') selectViewMode('free')
+  if (dx || dy) {
+    viewAdjusted = true
+    if (viewMode.value === 'follow') selectViewMode('free')
+  }
   offsetX.value += dx
   offsetY.value += dy
   lastMouseX = e.clientX
@@ -929,7 +1012,7 @@ function onTouchMove(e) {
     
     const zoomFactor = dist / initialPinchDist
     const oldScale = scale.value
-    const newScale = Math.max(0.1, Math.min(20, oldScale * zoomFactor))
+    const newScale = Math.max(minScale.value, Math.min(20, oldScale * zoomFactor))
     
     zoomAt(newScale, center.x - rect.left, center.y - rect.top)
     initialPinchDist = dist
@@ -945,9 +1028,20 @@ function onTouchCancel() {
 
 watch(containerRef, (container, _, onCleanup) => {
   if (!container) return
+  let lastWidth = 0
+  let lastHeight = 0
   const observer = new ResizeObserver(() => {
-    if (!container.clientWidth || !container.clientHeight) return
-    if (!mapFitPending || !autoFit()) requestDraw()
+    const { clientWidth: width, clientHeight: height } = container
+    if (!width || !height) return
+    if (props.compact && viewAdjusted && lastWidth && lastHeight) {
+      offsetX.value += (width - lastWidth) / 2
+      offsetY.value += (height - lastHeight) / 2
+    }
+    const resized = width !== lastWidth || height !== lastHeight
+    lastWidth = width
+    lastHeight = height
+    const shouldFit = mapFitPending || (props.compact && resized && !viewAdjusted)
+    if (!shouldFit || !autoFit()) requestDraw()
   })
   observer.observe(container)
   onCleanup(() => observer.disconnect())
@@ -959,6 +1053,7 @@ watch(() => props.connected, (connected) => {
     offscreenCanvas = null
     mapInfo.value = null
     mapFitPending = true
+    viewAdjusted = false
   }
   navPathPoints.value = []
   goalPoint.value = null
@@ -983,6 +1078,7 @@ watch(() => props.mapData, (newData) => {
     offscreenCanvas = null
     mapInfo.value = null
     mapFitPending = true
+    viewAdjusted = false
     requestDraw()
   }
 }, { deep: true })
@@ -1058,11 +1154,13 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  if (drawFrame !== null) cancelAnimationFrame(drawFrame)
   if (arriveTimer) clearTimeout(arriveTimer)
 })
 
 defineExpose({
   resetView,
+  selectViewMode,
   clearGoal: () => { goalPoint.value = null; navPathPoints.value = []; draw() },
   clearPose: () => { poseAnchor.value = null; poseDrag.value = null; draw() }
 })
@@ -1160,6 +1258,31 @@ defineExpose({
   flex-direction: column;
   position: relative;
 }
+.map-card--compact {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.map-card--compact .map-header {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  z-index: 1;
+  min-height: 0;
+  padding: 0;
+}
+.map-card--compact .map-view-switch { background: var(--bg-card); }
+.map-card--compact .map-canvas-container,
+.map-card--compact .map-placeholder { background: transparent; }
+.map-card--compact .map-placeholder { padding: 8px; }
+.map-card--compact .placeholder-icon { display: none; }
 .map-placeholder {
   display: flex;
   flex: 1;

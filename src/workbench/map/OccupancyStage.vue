@@ -1,24 +1,36 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { createOccupancyRenderer } from './occupancyRenderer.js'
+import { occupancyAppearance } from './mapAppearance.js'
 
 const props = defineProps({
   map: Object,
   pose: Object,
+  draftPose: Object,
   route: Array,
   layers: Object,
   picking: Boolean,
   pointPicking: Boolean,
+  pointAdjusting: Boolean,
+  smoothFollow: Boolean,
+  sceneStyle: Boolean,
   appearance: { type: String, default: 'dark' },
   points: { type: Float32Array, default: undefined },
   raster: { type: Uint8Array, default: undefined },
 })
-const emit = defineEmits(['pose-picked', 'point-picked', 'cursor', 'count', 'following', 'zoom'])
+const emit = defineEmits(['pose-picked', 'point-picked', 'point-right-picked', 'cursor', 'count', 'following', 'zoom'])
 const canvas = ref(null)
 const unavailable = ref(false)
+const stageStyle = computed(() => props.sceneStyle ? { backgroundColor: occupancyAppearance(props.appearance).backdrop } : undefined)
 const validMap = computed(() => {
   const map = props.map
   return map && Number.isFinite(map.width) && Number.isFinite(map.height) && map.width > 0 && map.height > 0
+})
+const canvasLabel = computed(() => {
+  if (props.picking) return '二维占据栅格，按下后拖动设定朝向'
+  if (props.pointAdjusting) return '二维占据栅格，右键选择巡检点与新位置'
+  if (props.pointPicking) return '二维占据栅格，点击添加巡检点'
+  return '二维占据栅格地图'
 })
 const emptyRoute = []
 let viewer = null
@@ -27,13 +39,17 @@ function applyMap() {
   viewer?.setMap(validMap.value ? props.map : null, props.points, props.raster)
 }
 
+function normalizedPose(pose) {
+  if (!pose || !Number.isFinite(pose.x) || !Number.isFinite(pose.y)) return null
+  return { x: pose.x, y: pose.y, yaw: Number.isFinite(pose.yaw) ? pose.yaw : 0 }
+}
+
 function applyPose() {
-  const pose = props.pose
-  if (!pose || !Number.isFinite(pose.x) || !Number.isFinite(pose.y)) {
-    viewer?.setPose(null)
-    return
-  }
-  viewer?.setPose({ x: pose.x, y: pose.y, yaw: Number.isFinite(pose.yaw) ? pose.yaw : 0 })
+  viewer?.setPose(normalizedPose(props.pose))
+}
+
+function applyDraftPose() {
+  viewer?.setDraftPose(normalizedPose(props.draftPose))
 }
 
 function applyRoute() {
@@ -45,18 +61,21 @@ onMounted(() => {
     viewer = createOccupancyRenderer(canvas.value, {
       picked: value => emit('pose-picked', value),
       pointPicked: value => emit('point-picked', value),
+      pointRightPicked: value => emit('point-right-picked', value),
       cursor: value => emit('cursor', value),
       count: value => emit('count', value),
       following: value => emit('following', value),
       zoom: value => emit('zoom', value),
-    })
+    }, { smoothFollow: props.smoothFollow, sceneStyle: props.sceneStyle })
     viewer.setAppearance(props.appearance)
     viewer.setLayers(props.layers)
     applyMap()
     applyPose()
+    applyDraftPose()
     applyRoute()
     viewer.setPicking(props.picking)
     viewer.setPointPicking(props.pointPicking)
+    viewer.setPointAdjusting(props.pointAdjusting)
   } catch {
     viewer?.dispose()
     viewer = null
@@ -71,10 +90,12 @@ watch(() => [
   props.map?.originYaw, props.map?.seed, props.map?.widthCells, props.map?.heightCells, props.points, props.raster,
 ], applyMap)
 watch(() => [props.pose?.x, props.pose?.y, props.pose?.yaw], applyPose)
+watch(() => [props.draftPose?.x, props.draftPose?.y, props.draftPose?.yaw], applyDraftPose)
 watch(() => [props.route, props.map?.route], applyRoute, { deep: true })
 watch(() => props.layers, value => viewer?.setLayers(value), { deep: true })
 watch(() => props.picking, value => viewer?.setPicking(value))
 watch(() => props.pointPicking, value => viewer?.setPointPicking(value))
+watch(() => props.pointAdjusting, value => viewer?.setPointAdjusting(value))
 watch(() => props.appearance, value => viewer?.setAppearance(value))
 
 defineExpose({
@@ -85,11 +106,12 @@ defineExpose({
 </script>
 
 <template>
-  <div class="occupancy-stage" :class="{ 'is-picking': picking || pointPicking }" :data-appearance="appearance">
+  <div class="occupancy-stage" :class="{ 'is-picking': picking || pointPicking || pointAdjusting }"
+    :data-appearance="appearance" :style="stageStyle">
     <canvas
       ref="canvas"
       tabindex="0"
-      :aria-label="picking ? '二维占据栅格，按下后拖动设定朝向' : pointPicking ? '二维占据栅格，点击添加巡检点' : '二维占据栅格地图'"
+      :aria-label="canvasLabel"
     ></canvas>
     <div v-if="unavailable" class="scene-status" role="status">当前浏览器无法绘制二维地图</div>
     <div v-else-if="!validMap" class="scene-status" role="status">选择地图后查看二维栅格</div>

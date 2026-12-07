@@ -17,6 +17,7 @@
           class="btn-mini"
           :class="{ active: followRobot }"
           :aria-pressed="followRobot"
+          :disabled="localPosePicking && posePicking"
           :title="usesMapPose ? '近距离跟随机器狗' : '视角跟随机器狗移动'"
           @click="followRobot = !followRobot"
         >
@@ -27,7 +28,8 @@
           class="btn-mini"
           :class="{ active: topView }"
           :aria-pressed="topView"
-          title="沿 Z 轴垂直俯视，拖动平移、滚轮缩放"
+          :disabled="localPoseSelection"
+          :title="localPosePicking ? '俯视时右键拖动平移，左键拖动旋转' : '沿 Z 轴垂直俯视，拖动平移、滚轮缩放'"
           @click="setTopView"
         >Z 轴俯视</button>
         <button v-if="manualActions" type="button" class="btn-mini" @click="clearGlobalMap" title="清空累积 3D 点云地图">清空地图</button>
@@ -48,12 +50,76 @@
       <div
         ref="stageRef"
         class="scene3d-stage"
-        :style="{ cursor: manualActions && isSettingPose ? 'crosshair' : 'grab' }"
+        :style="{ cursor: posePicking ? 'crosshair' : 'grab', '--scene-footer-inset': `${overlayBottomInset}px` }"
         @pointerdown="onStagePointerDown"
         @pointermove="onStagePointerMove"
         @pointerup="onStagePointerUp"
+        @pointercancel="cancelStageDrag"
+        @lostpointercapture="cancelStageDrag"
+        @contextmenu="onStageContextMenu"
+        @wheel="onStageWheel"
+        @pointerleave="hoverWorld = null"
         @dblclick="onStageDblClick"
+        @keydown.esc="onStageEscape"
       >
+        <div v-if="$slots['stage-overlay']" class="scene3d-overlay">
+          <div
+            ref="stageOverlayRef"
+            class="scene3d-overlay-content"
+            @pointerdown.stop
+            @pointermove.stop
+            @pointerup.stop
+            @pointercancel.stop
+            @click.stop
+            @dblclick.stop
+            @wheel.stop
+          >
+            <slot name="stage-overlay" :width="stageSize.width" :height="stageSize.height" :bottom-inset="overlayBottomInset"></slot>
+          </div>
+        </div>
+
+        <div v-if="$slots['person-details'] && personTargets.length" v-show="!(localPosePicking && posePicking)"
+          class="scene3d-person-targets">
+          <button
+            v-for="target in personTargets"
+            :key="target.id"
+            type="button"
+            class="scene3d-person-target"
+            :aria-label="`查看${target.label}的证据，人员 ${target.personCount}，RFID 标签数 ${target.rfidCount}`"
+            :aria-expanded="selectedPersonId === target.id"
+            :aria-controls="selectedPersonId === target.id ? personDetailsId : undefined"
+            :style="{ left: `${target.left}px`, top: `${target.top}px`, width: `${target.width}px`, height: `${target.height}px` }"
+            @pointerdown.stop="startPersonPress"
+            @pointermove.stop="movePersonPress"
+            @pointerup.stop="endPersonPress"
+            @pointercancel.stop="cancelPersonPress"
+            @click.stop="openPersonDetails(target, $event)"
+            @dblclick.stop
+            @wheel.stop
+          ></button>
+        </div>
+
+        <div v-if="$slots['person-details'] && selectedPerson && selectedPersonTarget" v-show="!(localPosePicking && posePicking)"
+          class="scene3d-person-details">
+          <div
+            :id="personDetailsId"
+            ref="personDetailsRef"
+            class="scene3d-person-panel"
+            role="dialog"
+            aria-label="人员证据详情"
+            tabindex="-1"
+            @pointerdown.stop
+            @pointermove.stop
+            @pointerup.stop
+            @pointercancel.stop
+            @click.stop
+            @dblclick.stop
+            @wheel.stop
+          >
+            <slot name="person-details" :person="selectedPerson" :close="dismissPersonDetails"></slot>
+          </div>
+        </div>
+
         <div v-if="webglUnavailable" class="scene3d-offline-banner" role="status">
           当前浏览器无法渲染 WebGL，仍可查看二维栅格地图。
         </div>
@@ -61,8 +127,10 @@
           离线预览模式 · 连接机器狗或启动 Isaac 仿真后实时渲染 3D 点云与机器狗姿态
         </div>
 
-        <div v-if="manualActions && isSettingPose" class="scene3d-hint pose">
-          在地面按住拖动箭头方向，松开后下发 3D 初始定位 (/initialpose)
+        <div v-if="posePicking" class="scene3d-hint pose">
+          {{ localPosePicking ? '在地图上按下选择位置，拖动设定朝向' : '在地面按住拖动箭头方向，松开后下发 3D 初始定位 (/initialpose)' }}
+          <span v-if="localPoseSelection"> · 滚轮缩放 · 右键拖动平移</span>
+          <span v-if="temporaryOccupancy"> · 已临时显示 2D 地图</span>
         </div>
         <div v-else-if="manualActions && (isNavigating || isLocalizing || multiPointMode)" class="scene3d-hint goal">
           {{ multiPointMode ? '拖动旋转 · 单击地面连续添加 3D 航点' : '拖动旋转 · 单击地面设定 3D 导航目标' }}
@@ -74,15 +142,24 @@
           <span><i class="route-point"></i>任务点</span>
         </div>
 
-        <div class="scene3d-layer-bar">
-          <label v-for="item in layerList" :key="item.key" class="layer-pill">
-            <input v-model="localLayers[item.key]" type="checkbox">
-            <span>{{ item.label }}</span>
-          </label>
-        </div>
-
-        <div v-if="hoverWorld" class="scene3d-coords">
-          X {{ hoverWorld.x.toFixed(2) }} m · Y {{ hoverWorld.y.toFixed(2) }} m
+        <div ref="stageFooterRef" class="scene3d-footer">
+          <div class="scene3d-layer-bar">
+            <label v-for="item in layerList" :key="item.key" class="layer-pill">
+              <input v-if="item.key === 'map'" type="checkbox" :checked="showOccupancy" :disabled="temporaryOccupancy"
+                @change="preferredOccupancy = $event.target.checked">
+              <input v-else v-model="localLayers[item.key]" type="checkbox">
+              <span>{{ item.label }}</span>
+            </label>
+            <label v-if="enablePersonLayer" class="layer-pill">
+              <input v-model="localLayers.people" type="checkbox">
+              <span>人员标记</span>
+            </label>
+          </div>
+          <slot name="stage-coordinates" :cursor="hoverWorld">
+            <div v-if="hoverWorld" class="scene3d-coords">
+              X {{ hoverWorld.x.toFixed(2) }} m · Y {{ hoverWorld.y.toFixed(2) }} m
+            </div>
+          </slot>
         </div>
       </div>
     </div>
@@ -90,11 +167,13 @@
 </template>
 
 <script setup>
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, useId, watch } from 'vue'
 import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
+import { pointCloudColorStops } from '../../workbench/map/mapAppearance.js'
 import { useAppearance } from '../composables/useAppearance.js'
 import { createInspectionRoute3D } from './inspectionRoute3D.js'
+import { createPersonMarkers3D } from './personMarker3D.js'
 import { paintOccupancyRaster } from './occupancyRaster.js'
 import UiIcon from './UiIcon.vue'
 
@@ -108,6 +187,8 @@ const props = defineProps({
   mapPose: { type: Object, default: null },
   planData: { type: Object, default: null },
   inspectionRoute: { type: Object, default: null },
+  people: { type: Array, default: () => [] },
+  enablePersonLayer: { type: Boolean, default: false },
   pointCloudData: { type: Object, default: null },
   registeredCloudData: { type: Object, default: null },
   fastlioPathData: { type: Object, default: null },
@@ -115,6 +196,8 @@ const props = defineProps({
   localizationPathData: { type: Object, default: null },
   globalMapData: { type: Object, default: null },
   historicalPreview: { type: Boolean, default: false },
+  appearance: { type: String, default: null },
+  cloudStyle: { type: String, default: 'pose-demo' },
   savedCloudPhase: { type: String, default: 'idle' },
   layers: { type: Object, default: () => ({}) },
   isMapping: { type: Boolean, default: false },
@@ -122,6 +205,9 @@ const props = defineProps({
   isNavigating: { type: Boolean, default: false },
   isSettingPose: { type: Boolean, default: false },
   manualActions: { type: Boolean, default: true },
+  localPosePicking: Boolean,
+  draftPose: Object,
+  planVisible: { type: Boolean, default: undefined },
   multiPointMode: { type: Boolean, default: false },
   waypoints: { type: Array, default: () => [] },
   activeWaypoint: { type: Object, default: null }
@@ -129,13 +215,27 @@ const props = defineProps({
 
 const emit = defineEmits([
   'update:isSettingPose',
+  'update:planVisible',
   'goal-set',
   'waypoint-add',
   'initial-pose-set'
 ])
 const usesMapPose = computed(() => props.poseSource === 'map' || props.mapPose !== null)
+const posePicking = computed(() => props.isSettingPose && (props.manualActions || props.localPosePicking))
+const localPoseSelection = computed(() => props.localPosePicking && posePicking.value)
 
 const stageRef = ref(null)
+const stageSize = shallowRef({ width: 0, height: 0 })
+const stageOverlayRef = ref(null)
+const stageFooterRef = ref(null)
+const overlayBottomInset = ref(0)
+const personDetailsRef = ref(null)
+const personDetailsId = useId()
+const personTargets = shallowRef([])
+const selectedPersonId = ref(null)
+const selectedPerson = computed(() => selectedPersonId.value === null ? null
+  : props.people?.find((person, index) => (person?.id ?? index) === selectedPersonId.value))
+const selectedPersonTarget = computed(() => personTargets.value.find(target => target.id === selectedPersonId.value))
 const webglUnavailable = ref(false)
 const followRobot = ref(false)
 const topView = ref(false)
@@ -143,7 +243,8 @@ const pointCount = ref(0)
 const mapPointCount = ref(0)
 const savedPointCount = ref(0)
 const hoverWorld = ref(null)
-const { resolvedTheme } = useAppearance()
+const { resolvedTheme: inheritedTheme } = useAppearance()
+const resolvedTheme = computed(() => props.appearance ?? inheritedTheme.value)
 const scenePalettes = {
   dark: { background: 0x050c16, majorGrid: 0x1e3a5f, minorGrid: 0x0f2238 },
   light: { background: 0xe9f1f8, majorGrid: 0x8cabc8, minorGrid: 0xc6d9eb }
@@ -182,8 +283,18 @@ const localLayers = reactive({
   scan: false,
   robot: true,
   path: true,
+  people: true,
   goal: true
 })
+const preferredOccupancy = computed({
+  get: () => props.planVisible ?? localLayers.map,
+  set: (value) => {
+    if (props.planVisible === undefined) localLayers.map = value
+    else emit('update:planVisible', value)
+  },
+})
+const temporaryOccupancy = computed(() => props.localPosePicking && posePicking.value && !preferredOccupancy.value && Boolean(props.mapData?.info))
+const showOccupancy = computed(() => preferredOccupancy.value || temporaryOccupancy.value)
 
 const layerList = [
   { key: 'grid', label: '网格' },
@@ -217,16 +328,22 @@ let robotGroup = null
 let robotBeacon = null
 let planLine = null
 let inspectionRouteOverlay = null
+let personMarkers = null
 let trajLine = null
 let waypointGroup = null
 let poseArrow = null
+let localPoseMarker = null
 
 const raycaster = new THREE.Raycaster()
 const groundPlane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0)
 const tfTree = Object.create(null)
 
-let poseDragStart = null
+let poseDrag = null
+let viewDrag = null
+let orbitDrag = null
 let pointerDownPosition = null
+let personPress = null
+let personTrigger = null
 let lastGoalClickTime = 0
 let lastRobotPos = new THREE.Vector3()
 let hasRobotPos = false
@@ -429,6 +546,62 @@ function resizeRobotBeacon(height) {
   robotBeacon.scale.set(size, size, 1)
 }
 
+function createLocalPoseMarker() {
+  const image = document.createElement('canvas')
+  image.width = 160
+  image.height = 96
+  const context = image.getContext('2d')
+  if (!context) return null
+
+  context.beginPath()
+  context.moveTo(138, 48)
+  context.lineTo(91, 19)
+  context.lineTo(91, 35)
+  context.lineTo(43, 35)
+  context.lineTo(43, 61)
+  context.lineTo(91, 61)
+  context.lineTo(91, 77)
+  context.closePath()
+  context.lineJoin = 'round'
+  context.lineWidth = 14
+  context.strokeStyle = '#071827'
+  context.stroke()
+  context.fillStyle = '#74dbef'
+  context.fill()
+  context.strokeStyle = '#effdff'
+  context.lineWidth = 3
+  context.stroke()
+
+  context.beginPath()
+  context.arc(43, 48, 16, 0, Math.PI * 2)
+  context.fillStyle = '#071827'
+  context.fill()
+  context.strokeStyle = '#effdff'
+  context.lineWidth = 4
+  context.stroke()
+  context.beginPath()
+  context.arc(43, 48, 7, 0, Math.PI * 2)
+  context.fillStyle = '#74dbef'
+  context.fill()
+
+  const texture = new THREE.CanvasTexture(image)
+  texture.colorSpace = THREE.SRGBColorSpace
+  const geometry = new THREE.PlaneGeometry(1, image.height / image.width)
+  geometry.translate((image.width / 2 - 43) / image.width, 0, 0)
+  const marker = new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({
+    map: texture, transparent: true, depthTest: false, depthWrite: false, fog: false, toneMapped: false,
+  }))
+  marker.visible = false
+  marker.renderOrder = 30
+  return marker
+}
+
+function resizeLocalPoseMarker() {
+  if (!localPoseMarker || !camera.isOrthographicCamera) return
+  const viewHeight = (camera.top - camera.bottom) / camera.zoom
+  localPoseMarker.scale.setScalar(viewHeight * 84 / Math.max(viewportHeight, 1))
+}
+
 function updateCameraViewport() {
   const aspect = viewportWidth / viewportHeight
   if (camera.isOrthographicCamera) {
@@ -441,6 +614,25 @@ function updateCameraViewport() {
   }
   camera.updateProjectionMatrix()
   if (robotBeacon) resizeRobotBeacon(viewportHeight)
+  resizeLocalPoseMarker()
+}
+
+function resizeStage() {
+  const stage = stageRef.value
+  if (!stage) return
+  const { width: cssWidth, height: cssHeight } = stage.getBoundingClientRect()
+  if (stageSize.value.width !== cssWidth || stageSize.value.height !== cssHeight) {
+    stageSize.value = { width: cssWidth, height: cssHeight }
+  }
+  const { clientWidth: width, clientHeight: height } = stage
+  if (!renderer || !camera || !width || !height) return
+  if (viewportWidth !== width || viewportHeight !== height) {
+    viewportWidth = width
+    viewportHeight = height
+    updateCameraViewport()
+    renderer.setSize(width, height, false)
+  }
+  if (pendingCloudFit) fitSavedCloud()
 }
 
 function setCameraMode(top) {
@@ -458,12 +650,12 @@ function setCameraMode(top) {
   }
 
   controls = new OrbitControls(camera, renderer.domElement)
-  controls.enabled = !(props.manualActions && props.isSettingPose)
+  controls.enabled = !posePicking.value
   controls.enableDamping = true
   controls.dampingFactor = 0.08
   if (top) {
     controls.enableRotate = false
-    controls.mouseButtons.LEFT = THREE.MOUSE.PAN
+    controls.mouseButtons.LEFT = props.localPosePicking ? null : THREE.MOUSE.PAN
     controls.touches.ONE = THREE.TOUCH.PAN
     controls.minZoom = 0.1
     controls.maxZoom = 24
@@ -487,8 +679,8 @@ function initThree() {
   scene.background = new THREE.Color(palette.background)
   scene.fog = new THREE.FogExp2(palette.background, 0.014)
 
-  viewportWidth = Math.max(container.clientWidth, 300)
-  viewportHeight = Math.max(container.clientHeight, 260)
+  viewportWidth = stageSize.value.width || 300
+  viewportHeight = stageSize.value.height || 260
 
   try {
     renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' })
@@ -498,7 +690,7 @@ function initThree() {
     return
   }
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2))
-  renderer.setSize(viewportWidth, viewportHeight)
+  renderer.setSize(viewportWidth, viewportHeight, false)
   container.appendChild(renderer.domElement)
 
   setCameraMode(false)
@@ -573,6 +765,8 @@ function initThree() {
 
   inspectionRouteOverlay = createInspectionRoute3D()
   scene.add(inspectionRouteOverlay.group)
+  personMarkers = createPersonMarkers3D()
+  scene.add(personMarkers.group)
 
   trajLine = new THREE.Line(
     new THREE.BufferGeometry(),
@@ -586,17 +780,14 @@ function initThree() {
   waypointGroup = new THREE.Group()
   scene.add(waypointGroup)
 
-  // Initial pose preview arrow
-  poseArrow = new THREE.ArrowHelper(
-    new THREE.Vector3(1, 0, 0),
-    new THREE.Vector3(0, 0, 0.08),
-    1.2,
-    0xfbbf24,
-    0.32,
-    0.2
-  )
-  poseArrow.visible = false
-  scene.add(poseArrow)
+  if (props.localPosePicking) {
+    localPoseMarker = createLocalPoseMarker()
+    if (localPoseMarker) scene.add(localPoseMarker)
+  } else {
+    poseArrow = new THREE.ArrowHelper(new THREE.Vector3(1, 0, 0), new THREE.Vector3(0, 0, 0.08), 1.2, 0xfbbf24, 0.32, 0.2)
+    poseArrow.visible = false
+    scene.add(poseArrow)
+  }
 
   syncLayerVisibility()
 
@@ -604,6 +795,8 @@ function initThree() {
     animFrameId = requestAnimationFrame(animate)
     controls.update()
     inspectionRouteOverlay?.updateLabels(camera, viewportWidth, viewportHeight)
+    const targets = personMarkers?.fitToViewport(camera, viewportWidth, viewportHeight, inspectionRouteOverlay?.group, stageObstacleBoxes)
+    if (targets) personTargets.value = targets
     renderer.render(scene, camera)
   }
   animate()
@@ -613,7 +806,7 @@ function syncLayerVisibility() {
   if (!scene) return
   if (gridHelper) gridHelper.visible = localLayers.grid
   if (originAxes) originAxes.visible = localLayers.grid
-  if (mapMesh) mapMesh.visible = localLayers.map
+  if (mapMesh) mapMesh.visible = showOccupancy.value
   if (liveCloudPoints) liveCloudPoints.visible = localLayers.pointcloud
   if (regCloudPoints) regCloudPoints.visible = localLayers.registered && !(props.historicalPreview && savedPointCount.value && !props.isMapping)
   if (savedMapPoints) savedMapPoints.visible = localLayers.registered && !props.isMapping
@@ -622,8 +815,174 @@ function syncLayerVisibility() {
   if (robotBeacon) robotBeacon.visible = usesMapPose.value && localLayers.robot && hasRobotPos
   if (planLine) planLine.visible = localLayers.path
   if (inspectionRouteOverlay) inspectionRouteOverlay.group.visible = localLayers.path
+  if (personMarkers) personMarkers.group.visible = props.enablePersonLayer && localLayers.people
+  if (!props.enablePersonLayer || !localLayers.people) {
+    if (personTargets.value.length) personTargets.value = []
+    closePersonDetails()
+  }
   if (trajLine) trajLine.visible = localLayers.path
   if (waypointGroup) waypointGroup.visible = localLayers.goal
+}
+
+function updatePersonMarkers() {
+  personMarkers?.update(props.enablePersonLayer && props.people ? props.people : [])
+  syncLayerVisibility()
+}
+
+function stageObstacleBoxes() {
+  const stage = stageRef.value
+  if (!stage) return []
+  const origin = stage.getBoundingClientRect()
+  const overlay = stageOverlayRef.value
+  const blocks = Array.from(overlay?.querySelectorAll('[data-scene-obstacle]') ?? [])
+  const controls = blocks.length ? blocks.map(node => [node.dataset.sceneObstacle, node]) : [['minimap', overlay]]
+  return [...controls,
+    ['legend', stage.querySelector('.inspection-route-legend')],
+    ['layers', stage.querySelector('.scene3d-layer-bar')],
+    ['coordinates', stage.querySelector('.scene-coordinates, .scene3d-coords')],
+  ].flatMap(([kind, node]) => {
+    if (!node?.getClientRects().length) return []
+    const rect = node.getBoundingClientRect()
+    const left = Math.max(0, rect.left - origin.left)
+    const top = Math.max(0, rect.top - origin.top)
+    const right = Math.min(origin.width, rect.right - origin.left)
+    const bottom = Math.min(origin.height, rect.bottom - origin.top)
+    return right > left && bottom > top ? [{ kind, left, top, right, bottom }] : []
+  })
+}
+
+function boxOverlap(a, b) {
+  return Math.max(0, Math.min(a.right, b.right) - Math.max(a.left, b.left)) *
+    Math.max(0, Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top))
+}
+
+function compactPersonDetails(placement, width, height, controls, footer) {
+  const margin = 4
+  const lefts = [placement.left, ...controls.map(box => box.right), viewportWidth - width - margin]
+  let best = null
+  for (const x of lefts) {
+    const left = Math.max(margin, Math.min(viewportWidth - width - margin, x))
+    const column = controls.filter(box => box.left < left + width && box.right > left)
+    for (const top of [margin, ...column.map(box => box.bottom + margin)]) {
+      let bottom = viewportHeight - margin
+      for (const box of column) {
+        if (box.bottom > top) bottom = Math.min(bottom, box.top - margin)
+      }
+      const available = Math.min(height, bottom - top)
+      if (available <= 0) continue
+      const aboveFooter = footer && footer.left < left + width && footer.right > left ? footer.top - top - margin : available
+      const fittedHeight = aboveFooter >= Math.min(available, 130) ? Math.min(available, aboveFooter) : available
+      if (!best || fittedHeight > best.height) best = { left, top, height: fittedHeight }
+    }
+  }
+  return best
+}
+
+function positionPersonDetails() {
+  const panel = personDetailsRef.value
+  const target = selectedPersonTarget.value
+  if (!panel || !target) return
+  const margin = 8
+  const gap = 10
+  const width = panel.offsetWidth
+  let height = Math.min(panel.scrollHeight, viewportHeight - 2 * margin)
+  if (width <= 0 || height <= 0) return
+
+  const center = (target.left + target.right - width) / 2
+  const sideY = (target.top + target.bottom - height) / 2
+  const positions = [
+    [target.right + gap, target.top], [target.left - gap - width, target.top],
+    [center, target.bottom + gap], [center, target.top - gap - height],
+    [target.right + gap, sideY], [target.left - gap - width, sideY],
+  ]
+  const obstacles = stageObstacleBoxes()
+  const controls = obstacles.filter(box => box.kind === 'minimap' || box.kind === 'camera')
+  const footer = obstacles.find(box => box.kind === 'layers')
+  for (const box of controls) {
+    const x = box.right + gap
+    const y = (footer?.top ?? viewportHeight - margin) - height
+    positions.push([x, y], [x, target.top], [center, box.bottom + gap])
+  }
+  const blocksControls = box => controls.some(control => boxOverlap(box, control) > 0)
+  let placement
+  let leastOverlap = Infinity
+  for (const [x, y] of positions) {
+    const left = Math.max(margin, Math.min(viewportWidth - width - margin, x))
+    const top = Math.max(margin, Math.min(viewportHeight - height - margin, y))
+    const box = { left, top, right: left + width, bottom: top + height }
+    const area = (blocksControls(box) ? viewportWidth * viewportHeight : 0) + 2 * boxOverlap(box, target) +
+      obstacles.reduce((total, obstacle) => total + boxOverlap(box, obstacle), 0)
+    if (area < leastOverlap) {
+      placement = box
+      leastOverlap = area
+    }
+    if (area === 0) break
+  }
+
+  if (blocksControls(placement)) {
+    // Keep overlay controls accessible and scroll the evidence card on narrow stages.
+    const fitted = compactPersonDetails(placement, width, height, controls, footer)
+    if (fitted) {
+      placement = fitted
+      height = fitted.height
+    }
+  }
+  panel.style.maxHeight = `${height}px`
+  panel.style.transform = `translate(${placement.left}px, ${placement.top}px)`
+  panel.style.visibility = 'visible'
+}
+
+function startPersonPress(event) {
+  if (event.button !== 0 || !event.isPrimary) return
+  personPress = { id: event.pointerId, node: event.currentTarget, x: event.clientX, y: event.clientY, dragged: false }
+  event.currentTarget.setPointerCapture(event.pointerId)
+}
+
+function movePersonPress(event) {
+  if (personPress?.id === event.pointerId && Math.hypot(event.clientX - personPress.x, event.clientY - personPress.y) > 6) {
+    personPress.dragged = true
+  }
+}
+
+function endPersonPress(event) {
+  if (personPress?.id !== event.pointerId) return
+  movePersonPress(event)
+  const { left, right, top, bottom } = event.currentTarget.getBoundingClientRect()
+  if (event.clientX < left || event.clientX > right || event.clientY < top || event.clientY > bottom) personPress.dragged = true
+}
+
+function cancelPersonPress() {
+  personPress = null
+}
+
+function openPersonDetails(target, event) {
+  const trigger = event.currentTarget
+  const clicked = event.detail === 0 || (personPress?.node === trigger && !personPress.dragged)
+  cancelPersonPress()
+  if (!clicked) return
+  personTrigger = trigger
+  selectedPersonId.value = target.id
+  void nextTick(() => {
+    if (selectedPersonId.value === target.id) personDetailsRef.value?.focus({ preventScroll: true })
+  })
+}
+
+function closePersonDetails(restoreFocus = false) {
+  if (selectedPersonId.value === null) return
+  selectedPersonId.value = null
+  if (restoreFocus && personTrigger?.isConnected) personTrigger.focus({ preventScroll: true })
+  personTrigger = null
+}
+
+function dismissPersonDetails() {
+  closePersonDetails(true)
+}
+
+function onStageEscape(event) {
+  if (selectedPersonId.value === null) return
+  event.preventDefault()
+  event.stopPropagation()
+  dismissPersonDetails()
 }
 
 function updateOccupancyMap(mapData) {
@@ -671,7 +1030,7 @@ function updateOccupancyMap(mapData) {
   const sin = Math.sin(yaw)
   mapMesh.rotation.z = yaw
   mapMesh.position.set(ox + (worldW * cos - worldH * sin) / 2, oy + (worldW * sin + worldH * cos) / 2, oz + 0.004)
-  mapMesh.visible = localLayers.map
+  mapMesh.visible = showOccupancy.value
   scene.add(mapMesh)
 }
 
@@ -864,7 +1223,7 @@ function updateGlobalMap(cloudMsg) {
   savedMapPoints.geometry = geometry
   savedPointCount.value = positions.length / 3
   if (props.historicalPreview) {
-    colorSavedCloud(resolvedTheme.value === 'light')
+    colorSavedCloud()
     scene.fog.density = 0.0015
   }
   if (props.historicalPreview || usesMapPose.value) {
@@ -874,13 +1233,11 @@ function updateGlobalMap(cloudMsg) {
   syncLayerVisibility()
 }
 
-function colorSavedCloud(light = false) {
+function colorSavedCloud() {
   const geometry = savedMapPoints?.geometry
   const positions = geometry?.getAttribute('position')
   if (!positions || !geometry.boundingBox) return
-  const low = new THREE.Color(light ? 0x2346a3 : 0x3972d8)
-  const middle = new THREE.Color(light ? 0x087d78 : 0x41d8c0)
-  const high = new THREE.Color(light ? 0x975413 : 0xf4cd78)
+  const [low, middle, high] = pointCloudColorStops(resolvedTheme.value, props.cloudStyle).map(stop => new THREE.Color(stop))
   const color = new THREE.Color()
   const base = geometry.boundingBox.min.z
   const delta = Math.max(0.1, geometry.boundingBox.max.z - base)
@@ -907,7 +1264,9 @@ watch(resolvedTheme, (theme) => {
     gridHelper.geometry = grid.geometry
     grid.material.dispose()
   }
-  if (props.historicalPreview) colorSavedCloud(theme === 'light')
+})
+watch([resolvedTheme, () => props.cloudStyle], () => {
+  if (props.historicalPreview) colorSavedCloud()
 })
 
 function fitTopView(target, halfHeight, highestZ = target.z) {
@@ -1143,52 +1502,225 @@ function pickGroundPoint(event) {
   )
   raycaster.setFromCamera(ndc, camera)
   const hit = new THREE.Vector3()
+  groundPlane.constant = localPoseSelection.value ? -(props.mapData?.info?.origin?.position?.z ?? 0) : 0
   return raycaster.ray.intersectPlane(groundPlane, hit) ? hit : null
 }
 
+function withinOccupancyMap(point) {
+  if (!mapMesh) return false
+  const { width, height, resolution } = props.mapData.info
+  const local = mapMesh.worldToLocal(point.clone())
+  return Math.abs(local.x) <= width * resolution / 2 && Math.abs(local.y) <= height * resolution / 2
+}
+
+function updatePoseArrow(pose) {
+  const marker = localPoseMarker ?? poseArrow
+  if (!marker) return
+  const visible = Boolean(posePicking.value && pose && [pose.x, pose.y, pose.yaw].every(Number.isFinite))
+  marker.visible = visible
+  if (!visible) return
+  const surfaceZ = props.localPosePicking ? props.mapData?.info?.origin?.position?.z ?? 0 : 0
+  marker.position.set(pose.x, pose.y, surfaceZ + 0.08)
+  if (localPoseMarker) localPoseMarker.rotation.z = pose.yaw
+  else poseArrow.setDirection(new THREE.Vector3(Math.cos(pose.yaw), Math.sin(pose.yaw), 0))
+}
+
+function releaseStagePointer(pointerId) {
+  if (renderer?.domElement.hasPointerCapture(pointerId)) renderer.domElement.releasePointerCapture(pointerId)
+}
+
+function cancelPoseDrag(event) {
+  if (!poseDrag || (event && poseDrag.pointerId !== event.pointerId)) return
+  const { pointerId } = poseDrag
+  poseDrag = null
+  pointerDownPosition = null
+  releaseStagePointer(pointerId)
+  updatePoseArrow(props.localPosePicking ? props.draftPose : null)
+}
+
+function cancelViewDrag(event) {
+  if (!viewDrag || (event && viewDrag.pointerId !== event.pointerId)) return
+  const { pointerId } = viewDrag
+  viewDrag = null
+  releaseStagePointer(pointerId)
+}
+
+function cancelOrbitDrag(event) {
+  if (!orbitDrag || (event && orbitDrag.pointerId !== event.pointerId)) return
+  const { pointerId, rotating } = orbitDrag
+  orbitDrag = null
+  if (rotating) {
+    controls.enableDamping = true
+    controls.minPolarAngle = 0
+  }
+  releaseStagePointer(pointerId)
+}
+
+function cancelStageDrag(event) {
+  cancelPoseDrag(event)
+  cancelViewDrag(event)
+  cancelOrbitDrag(event)
+}
+
+function panTopView(anchor, point) {
+  const delta = new THREE.Vector3().subVectors(anchor, point)
+  camera.position.add(delta)
+  controls.target.add(delta)
+  camera.updateMatrixWorld()
+}
+
+function updateViewDrag(event) {
+  const point = pickGroundPoint(event)
+  if (!point) return
+  const { anchor } = viewDrag
+  panTopView(anchor, point)
+  hoverWorld.value = { x: anchor.x, y: anchor.y }
+}
+
+function onStageWheel(event) {
+  if (!localPoseSelection.value || event.target !== renderer?.domElement || !camera?.isOrthographicCamera) return
+  event.preventDefault()
+  if (poseDrag || viewDrag) return
+  const anchor = pickGroundPoint(event)
+  if (!anchor) return
+  const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? viewportHeight : 1
+  const zoom = THREE.MathUtils.clamp(camera.zoom * Math.exp(-0.0013 * event.deltaY * unit), controls.minZoom, controls.maxZoom)
+  if (zoom === camera.zoom) return
+  camera.zoom = zoom
+  camera.updateProjectionMatrix()
+  const point = pickGroundPoint(event)
+  if (point) panTopView(anchor, point)
+  resizeLocalPoseMarker()
+  if (robotBeacon) resizeRobotBeacon(viewportHeight)
+}
+
+function onStageContextMenu(event) {
+  if (localPoseSelection.value && event.target === renderer?.domElement) event.preventDefault()
+}
+
+function rotateFromTopView(event) {
+  const dx = event.clientX - orbitDrag.x
+  const dy = event.clientY - orbitDrag.y
+  if (!orbitDrag.rotating) {
+    if (Math.hypot(dx, dy) <= 4) return
+    const target = controls.target.clone()
+    const halfHeight = (camera.top - camera.bottom) / (2 * camera.zoom)
+    setCameraMode(false)
+    const distance = halfHeight / Math.tan(THREE.MathUtils.degToRad(camera.fov / 2))
+    const tilt = 0.22
+    camera.position.copy(target).add(new THREE.Vector3(0, -distance * Math.sin(tilt), distance * Math.cos(tilt)))
+    controls.target.copy(target)
+    controls.minDistance = Math.min(controls.minDistance, distance * 0.5)
+    controls.maxDistance = Math.max(controls.maxDistance, distance * 2.5)
+    camera.far = Math.max(camera.far, controls.maxDistance * 2)
+    camera.updateProjectionMatrix()
+    controls.enableDamping = false
+    controls.minPolarAngle = 0.10
+    followRobot.value = false
+    orbitDrag.rotating = true
+  }
+  controls.rotateLeft(2 * Math.PI * dx / viewportHeight)
+  controls.rotateUp(2 * Math.PI * dy / viewportHeight)
+  orbitDrag.x = event.clientX
+  orbitDrag.y = event.clientY
+}
+
 function onStagePointerDown(event) {
-  if (!props.manualActions) return
+  if (poseDrag || viewDrag || orbitDrag) return
+  const startOrbit = props.localPosePicking && topView.value && !posePicking.value && event.button === 0 && event.pointerType !== 'touch'
+  if (!startOrbit && !props.manualActions && !posePicking.value && selectedPersonId.value === null) return
   if (event.target !== renderer?.domElement) {
     pointerDownPosition = null
     return
   }
-  pointerDownPosition = { x: event.clientX, y: event.clientY, button: event.button }
-  if (!props.isSettingPose || event.button !== 0) return
+  if (startOrbit) {
+    orbitDrag = { pointerId: event.pointerId, x: event.clientX, y: event.clientY, rotating: false }
+    renderer.domElement.setPointerCapture(event.pointerId)
+    return
+  }
+  if (localPoseSelection.value && event.button === 2 && camera?.isOrthographicCamera) {
+    const anchor = pickGroundPoint(event)
+    if (!anchor) return
+    viewDrag = { pointerId: event.pointerId, anchor }
+    renderer.domElement.setPointerCapture(event.pointerId)
+    event.preventDefault()
+    return
+  }
+  pointerDownPosition = { x: event.clientX, y: event.clientY, button: event.button, id: event.pointerId, dragged: false }
+  if (!posePicking.value || event.button !== 0) return
   const pt = pickGroundPoint(event)
-  if (!pt) return
-  poseDragStart = pt
+  if (!pt || (props.localPosePicking && !withinOccupancyMap(pt))) return
+  const yaw = props.localPosePicking ? props.draftPose?.yaw ?? props.mapPose?.yaw ?? 0 : 0
+  poseDrag = { pointerId: event.pointerId, point: pt, yaw }
+  renderer.domElement.setPointerCapture(event.pointerId)
   if (controls) controls.enabled = false
-  poseArrow.position.set(pt.x, pt.y, 0.08)
-  poseArrow.setDirection(new THREE.Vector3(1, 0, 0))
-  poseArrow.visible = true
+  updatePoseArrow({ x: pt.x, y: pt.y, yaw })
 }
 
 function onStagePointerMove(event) {
+  if (orbitDrag?.pointerId === event.pointerId) {
+    if (event.buttons & 1) rotateFromTopView(event)
+    else cancelOrbitDrag(event)
+    hoverWorld.value = null
+    return
+  }
+  if (viewDrag?.pointerId === event.pointerId) {
+    if (event.buttons & 2) updateViewDrag(event)
+    else cancelViewDrag(event)
+    return
+  }
+  const down = pointerDownPosition
+  if (down?.id === event.pointerId && Math.hypot(event.clientX - down.x, event.clientY - down.y) > 6) down.dragged = true
   const pt = pickGroundPoint(event)
   hoverWorld.value = pt ? { x: pt.x, y: pt.y } : null
-  if (props.manualActions && props.isSettingPose && poseDragStart && pt) {
-    const dir = new THREE.Vector3(pt.x - poseDragStart.x, pt.y - poseDragStart.y, 0)
-    if (dir.length() > 0.05) {
-      poseArrow.setDirection(dir.normalize())
+  if (poseDrag?.pointerId === event.pointerId && pt) {
+    if (!(event.buttons & 1)) {
+      cancelPoseDrag(event)
+      return
     }
+    const { point } = poseDrag
+    const dx = pt.x - point.x
+    const dy = pt.y - point.y
+    if (Math.hypot(dx, dy) > 0.05) poseDrag.yaw = Math.atan2(dy, dx)
+    updatePoseArrow({ x: point.x, y: point.y, yaw: poseDrag.yaw })
   }
 }
 
 function onStagePointerUp(event) {
-  const down = pointerDownPosition
-  pointerDownPosition = null
-  if (!props.manualActions) return
-  if (props.isSettingPose && poseDragStart) {
-    const pt = pickGroundPoint(event) || poseDragStart
-    const dx = pt.x - poseDragStart.x
-    const dy = pt.y - poseDragStart.y
-    const yaw = Math.hypot(dx, dy) > 0.05 ? Math.atan2(dy, dx) : 0
-    emit('initial-pose-set', { x: poseDragStart.x, y: poseDragStart.y, yaw })
-    poseDragStart = null
-    poseArrow.visible = false
-    if (controls) controls.enabled = true
+  if (orbitDrag?.pointerId === event.pointerId) {
+    if (event.button === 0) {
+      rotateFromTopView(event)
+      if (!orbitDrag.rotating) closePersonDetails()
+    }
+    cancelOrbitDrag(event)
     return
   }
+  if (viewDrag?.pointerId === event.pointerId) {
+    if (event.button === 2) updateViewDrag(event)
+    cancelViewDrag(event)
+    return
+  }
+  if (poseDrag && poseDrag.pointerId !== event.pointerId) return
+  const down = pointerDownPosition
+  pointerDownPosition = null
+  if (down?.id === event.pointerId && down.button === 0 && !down.dragged && event.target === renderer?.domElement &&
+    Math.hypot(event.clientX - down.x, event.clientY - down.y) <= 6) closePersonDetails()
+  if (poseDrag && posePicking.value) {
+    if (event.button !== 0) {
+      cancelPoseDrag(event)
+      return
+    }
+    const { point, yaw: lastYaw } = poseDrag
+    const pt = pickGroundPoint(event) || point
+    const dx = pt.x - point.x
+    const dy = pt.y - point.y
+    const value = { x: point.x, y: point.y, yaw: Math.hypot(dx, dy) > 0.05 ? Math.atan2(dy, dx) : lastYaw }
+    cancelPoseDrag(event)
+    updatePoseArrow(props.localPosePicking ? value : null)
+    emit('initial-pose-set', value)
+    return
+  }
+  if (!props.manualActions) return
   if (!down || down.button !== 0 || event.target !== renderer?.domElement) return
   if (Math.hypot(event.clientX - down.x, event.clientY - down.y) <= 8) {
     onStageDblClick(event)
@@ -1216,6 +1748,10 @@ function onStageDblClick(event) {
 
 function resetCamera() {
   if (!camera || !controls) return
+  if (localPoseSelection.value) {
+    setTopView()
+    return
+  }
   if (topView.value) setCameraMode(false)
   if (fitSavedCloud()) {
     if (usesMapPose.value) followRobot.value = false
@@ -1239,14 +1775,15 @@ function setTopView() {
   fitTopView(target, 7)
 }
 
-watch([() => props.isSettingPose, () => props.manualActions], ([setting, enabled]) => {
-  const posing = setting && enabled
+watch(posePicking, (posing) => {
   if (controls) controls.enabled = !posing
-  if (!posing) {
-    poseDragStart = null
-    if (poseArrow) poseArrow.visible = false
-  }
+  cancelStageDrag()
+  if (posing && props.localPosePicking) setTopView()
+  updatePoseArrow(props.localPosePicking ? props.draftPose : null)
 })
+watch(() => props.draftPose, (draft) => {
+  if (props.localPosePicking && !poseDrag) updatePoseArrow(draft)
+}, { deep: true })
 
 function updateTransforms(newData) {
   if (!newData?.transforms) return
@@ -1303,6 +1840,44 @@ watch(() => props.pointCloudData, updateLiveCloud)
 watch(() => props.registeredCloudData, updateRegisteredCloud)
 watch(() => props.planData, (msg) => updatePathLine(planLine, msg, 0.06))
 watch(() => props.inspectionRoute, updateInspectionRoute)
+watch(() => [props.people, props.enablePersonLayer], updatePersonMarkers, { deep: true })
+watch(() => props.mapPose?.mapId, () => closePersonDetails())
+watch([selectedPerson, selectedPersonTarget], ([person, target]) => {
+  if (!person || !target) closePersonDetails()
+  else positionPersonDetails()
+}, { flush: 'post' })
+watch(personDetailsRef, (panel, _, onCleanup) => {
+  if (!panel) return
+  const observer = new ResizeObserver(positionPersonDetails)
+  observer.observe(panel)
+  onCleanup(() => observer.disconnect())
+  positionPersonDetails()
+}, { flush: 'post' })
+watch(stageOverlayRef, (overlay, _, onCleanup) => {
+  const invalidateLayout = () => personMarkers?.invalidateLayout()
+  invalidateLayout()
+  if (!overlay) return
+  const updateOverlayBounds = () => {
+    const stage = stageRef.value?.getBoundingClientRect()
+    const footer = stageFooterRef.value?.getBoundingClientRect()
+    overlayBottomInset.value = stage && footer ? Math.max(0, stage.bottom - footer.top) : 0
+    invalidateLayout()
+  }
+  const sizeObserver = new ResizeObserver(updateOverlayBounds)
+  const positionObserver = typeof MutationObserver === 'function' ? new MutationObserver(invalidateLayout) : null
+  for (const block of [overlay, ...overlay.querySelectorAll('[data-scene-obstacle]')]) {
+    sizeObserver.observe(block)
+    positionObserver?.observe(block, { attributeFilter: ['style'] })
+  }
+  if (stageFooterRef.value) sizeObserver.observe(stageFooterRef.value)
+  const coordinates = stageFooterRef.value?.querySelector('.scene-coordinates')
+  if (coordinates) sizeObserver.observe(coordinates)
+  updateOverlayBounds()
+  onCleanup(() => {
+    sizeObserver.disconnect()
+    positionObserver?.disconnect()
+  })
+}, { flush: 'post' })
 watch(() => props.fastlioPathData, updateTrajectory)
 watch(() => props.localizationPathData, updateTrajectory)
 watch(() => props.localizationData, updateRobotPoseFromTfOrOdom)
@@ -1315,6 +1890,7 @@ watch(() => props.isNavigating, (nav) => {
   }
 })
 watch(localLayers, syncLayerVisibility, { deep: true })
+watch(showOccupancy, syncLayerVisibility)
 
 function exportGlobalMapPoints() {
   return Array.from(mapPositions.subarray(0, mapPointCount.value * 3))
@@ -1326,6 +1902,11 @@ defineExpose({
 })
 
 onMounted(() => {
+  if (!stageRef.value) return
+  resizeStage()
+  resizeObserver = new ResizeObserver(resizeStage)
+  resizeObserver.observe(stageRef.value)
+
   initThree()
   if (!renderer) return
   if (props.tfData) updateTransforms(props.tfData)
@@ -1336,23 +1917,14 @@ onMounted(() => {
   if (props.globalMapData) updateGlobalMap(props.globalMapData)
   if (props.planData) updatePathLine(planLine, props.planData, 0.06)
   updateInspectionRoute()
+  updatePersonMarkers()
   updateTrajectory()
   updateRobotPoseFromTfOrOdom()
   rebuildWaypoints()
-
-  resizeObserver = new ResizeObserver(() => {
-    const container = stageRef.value
-    if (!container || !renderer || !camera) return
-    const w = container.clientWidth
-    const h = container.clientHeight
-    if (!w || !h) return
-    viewportWidth = w
-    viewportHeight = h
-    updateCameraViewport()
-    renderer.setSize(w, h)
-    if (pendingCloudFit) fitSavedCloud()
-  })
-  if (stageRef.value) resizeObserver.observe(stageRef.value)
+  if (props.localPosePicking && posePicking.value) {
+    setTopView()
+    updatePoseArrow(props.draftPose)
+  }
 })
 
 onBeforeUnmount(() => {
@@ -1360,13 +1932,18 @@ onBeforeUnmount(() => {
   resizeObserver?.disconnect()
   controls?.dispose()
   inspectionRouteOverlay?.dispose()
+  personMarkers?.dispose()
   mapTexture?.dispose()
   savedMapPoints?.geometry.dispose()
   savedMapPoints?.material.dispose()
   robotBeacon?.material.map.dispose()
   robotBeacon?.material.dispose()
+  localPoseMarker?.geometry.dispose()
+  localPoseMarker?.material.map.dispose()
+  localPoseMarker?.material.dispose()
   gridHelper?.dispose()
   renderer?.dispose()
+  renderer?.forceContextLoss()
   if (renderer?.domElement?.parentNode) {
     renderer.domElement.parentNode.removeChild(renderer.domElement)
   }
@@ -1378,6 +1955,7 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   flex: 1;
+  min-width: 0;
   min-height: 360px;
 }
 
@@ -1472,6 +2050,89 @@ onBeforeUnmount(() => {
   background: var(--bg-primary);
 }
 
+.scene3d-stage > :deep(canvas) {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.scene3d-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  container-type: size;
+  pointer-events: none;
+}
+
+.scene3d-overlay-content {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  pointer-events: auto;
+}
+
+.scene3d-overlay-content:has([data-scene-obstacle]) {
+  pointer-events: none;
+}
+
+.scene3d-overlay-content :deep([data-scene-obstacle]) {
+  pointer-events: auto;
+}
+
+.scene3d-person-targets,
+.scene3d-person-details {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.scene3d-person-targets {
+  z-index: 2;
+}
+
+.scene3d-person-target {
+  position: absolute;
+  margin: 0;
+  border: 0;
+  border-radius: 9px;
+  padding: 0;
+  background: transparent;
+  pointer-events: auto;
+  cursor: pointer;
+  touch-action: none;
+}
+
+.scene3d-person-target:hover,
+.scene3d-person-target:focus-visible {
+  outline: 2px solid #c1afff;
+  outline-offset: 2px;
+}
+
+.scene3d-person-details {
+  z-index: 5;
+  container-type: size;
+}
+
+.scene3d-person-panel {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: max(150px, calc(min(25cqw, 25cqh) + 20px));
+  max-width: calc(100% - 16px);
+  max-height: calc(100% - 16px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  visibility: hidden;
+  pointer-events: auto;
+  cursor: auto;
+}
+
+.scene3d-person-panel:focus {
+  outline: none;
+}
+
 .scene3d-offline-banner {
   position: absolute;
   top: 12px;
@@ -1550,19 +2211,30 @@ onBeforeUnmount(() => {
   transform: rotate(45deg);
 }
 
-.scene3d-layer-bar {
+.scene3d-footer {
   position: absolute;
+  z-index: 4;
+  right: 12px;
   left: 12px;
   bottom: 10px;
-  z-index: 4;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 5px;
+  pointer-events: none;
+}
+
+.scene3d-layer-bar {
   display: flex;
   flex-wrap: wrap;
   gap: 5px;
+  max-width: 100%;
   padding: 5px 7px;
   border: 1px solid var(--border-color);
   border-radius: 8px;
   background: rgba(7, 17, 31, 0.82);
   backdrop-filter: blur(8px);
+  pointer-events: auto;
 }
 
 .layer-pill {
@@ -1581,10 +2253,7 @@ onBeforeUnmount(() => {
 }
 
 .scene3d-coords {
-  position: absolute;
-  right: 12px;
-  bottom: 10px;
-  z-index: 4;
+  margin-inline-start: auto;
   padding: 5px 9px;
   border: 1px solid var(--border-color);
   border-radius: 6px;

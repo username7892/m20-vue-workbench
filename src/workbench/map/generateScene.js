@@ -23,6 +23,13 @@ export function worldToMap(map, x, y) {
   return { x: dx * cos + dy * sin, y: -dx * sin + dy * cos }
 }
 
+export function mapContainsPoint(map, point) {
+  if (!map || !Number.isFinite(point?.x) || !Number.isFinite(point?.y)) return false
+  const { x, y } = worldToMap(map, point.x, point.y)
+  const tolerance = 1e-7
+  return x >= -tolerance && y >= -tolerance && x <= map.width + tolerance && y <= map.height + tolerance
+}
+
 function hitDistance(origin, dx, dy, shape) {
   const nearlyVertical = Math.abs(dx) <= 1e-7
   const nearlyHorizontal = Math.abs(dy) <= 1e-7

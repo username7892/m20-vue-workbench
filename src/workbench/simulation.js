@@ -1,4 +1,5 @@
-import { computed, onBeforeUnmount, ref } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { mapContainsPoint } from './map/generateScene.js'
 
 const initialMaps = [
   { id: 'assembly', label: '总装车间', width: 74, height: 48, seed: 15 },
@@ -6,7 +7,7 @@ const initialMaps = [
   { id: 'materials', label: '物料转运区', width: 62, height: 46, seed: 76 },
 ]
 
-function listRoutes(map) {
+function demoRoutesForMap(map) {
   if (map.archived) return []
   const make = proportions => proportions.map(([x, y]) => ({ x: x * map.width, y: y * map.height }))
   return [
@@ -27,7 +28,7 @@ function savedMaps() {
   } catch { return [] }
 }
 
-export function useWorkbenchSimulation() {
+export function useWorkbenchSimulation(tasks) {
   const archivedMaps = ref([])
   const customMaps = ref(savedMaps())
   const maps = computed(() => [...archivedMaps.value, ...initialMaps, ...customMaps.value])
@@ -45,13 +46,27 @@ export function useWorkbenchSimulation() {
   const completed = ref(0)
   const notice = ref('')
   const map = computed(() => maps.value.find(item => item.id === mapId.value) || maps.value[0])
-  const routes = computed(() => listRoutes(map.value))
-  const route = computed(() => routes.value.find(item => item.id === routeId.value))
+  const demoRoutes = computed(() => demoRoutesForMap(map.value))
+  const routes = computed(() => {
+    const currentMap = map.value
+    const configured = tasks.value.filter(task => task?.mapId === currentMap.id
+      && typeof task.id === 'string' && task.id && typeof task.name === 'string' && task.name.trim()
+      && Array.isArray(task.points) && task.points.length > 0 && task.points.every(point => mapContainsPoint(currentMap, point)))
+    return [...configured.map(task => ({ id: task.id, label: task.name, points: task.points })), ...demoRoutes.value]
+  })
+  const route = computed(() => running.value ? runningRoute : routes.value.find(item => item.id === routeId.value))
   let animation = 0
   let previous = 0
   let command = null
   let target = 0
+  let runningRoute
   let selectedManually = false
+
+  watch(route, value => {
+    if (value || !routeId.value) return
+    routeId.value = ''
+    completed.value = 0
+  })
 
   function setArchivedMaps(entries) {
     archivedMaps.value = entries
@@ -72,8 +87,7 @@ export function useWorkbenchSimulation() {
     connected.value = false
     picking.value = false
     candidate.value = null
-    localized.value = false
-    pose.value = null
+    resetPose()
     speed.value = 0
     notice.value = '已断开模拟设备'
   }
@@ -107,15 +121,14 @@ export function useWorkbenchSimulation() {
     mapId.value = id
     routeId.value = ''
     candidate.value = null
-    pose.value = null
-    localized.value = false
+    resetPose()
     completed.value = 0
     notice.value = ''
     picking.value = !selected.archived
   }
 
   function pickPose() {
-    if (map.value.archived || running.value || mapping.value) return
+    if (running.value || mapping.value) return
     release()
     picking.value = !picking.value
     if (!picking.value) candidate.value = null
@@ -126,12 +139,18 @@ export function useWorkbenchSimulation() {
   }
 
   function confirmPose() {
-    if (map.value.archived || !connected.value || !candidate.value || running.value || mapping.value) return
-    pose.value = { ...candidate.value }
+    const archived = map.value.archived
+    if ((!archived && !connected.value) || !picking.value || !candidate.value || running.value || mapping.value || emergency.value) return
+    pose.value = archived ? { ...candidate.value, z: 0, mapId: mapId.value } : { ...candidate.value }
     localized.value = true
     picking.value = false
     candidate.value = null
-    notice.value = '模拟初始位姿已确认'
+    notice.value = archived ? '归档预览位姿已确认' : '模拟初始位姿已确认'
+  }
+
+  function resetPose() {
+    pose.value = null
+    localized.value = false
   }
 
   function selectRoute(id) {
@@ -142,8 +161,11 @@ export function useWorkbenchSimulation() {
   }
 
   function startRoute() {
-    if (!connected.value || emergency.value || !localized.value || !route.value || !pose.value || mapping.value || running.value) return
+    const selected = route.value
+    if (map.value.archived || !connected.value || emergency.value || !localized.value || !selected || !pose.value
+      || mapping.value || running.value || picking.value) return
     release()
+    runningRoute = { ...selected, points: selected.points.map(point => ({ ...point })) }
     target = 0
     completed.value = 0
     running.value = true
@@ -183,7 +205,7 @@ export function useWorkbenchSimulation() {
   }
 
   function move(value) {
-    if (!connected.value || emergency.value || !localized.value || !pose.value || picking.value || running.value || mapping.value) return
+    if (map.value.archived || !connected.value || emergency.value || !localized.value || !pose.value || picking.value || running.value || mapping.value) return
     command = value
     schedule()
   }
@@ -212,7 +234,7 @@ export function useWorkbenchSimulation() {
         const metres = patrolSpeed * dt
         speed.value = patrolSpeed
         if (distance <= metres) {
-          pose.value = { ...next, yaw: angle }
+          pose.value = { x: next.x, y: next.y, yaw: angle }
           target++
           completed.value = target
         } else {
@@ -235,7 +257,7 @@ export function useWorkbenchSimulation() {
   onBeforeUnmount(() => cancelAnimationFrame(animation))
   return {
     maps, mapId, routeId, map, routes, route, connected, picking, candidate, localized, pose, running,
-    mapping, emergency, speed, completed, notice, toggleConnection, toggleEmergency, setArchivedMaps, selectMap, pickPose, propose, confirmPose,
+    mapping, emergency, speed, completed, notice, toggleConnection, toggleEmergency, setArchivedMaps, selectMap, pickPose, propose, confirmPose, resetPose,
     selectRoute, startRoute, stopRoute, startMap, saveMap, move, release,
   }
 }

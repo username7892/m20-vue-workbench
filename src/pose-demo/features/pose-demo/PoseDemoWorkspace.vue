@@ -39,21 +39,40 @@
         :map-data="grid"
         :global-map-data="cloud"
         :inspection-route="inspectionRoute"
+        :people="people"
         pose-source="map"
         :map-pose="pose"
         :manual-actions="false"
         historical-preview
-      />
-      <SlamMap
-        class="pose-demo-view"
-        :connected="Boolean(grid)"
-        :map-data="grid"
-        :inspection-route="inspectionRoute"
-        pose-source="map"
-        :map-pose="pose"
-        :manual-actions="false"
-        view-controls
-      />
+        enable-person-layer
+      >
+        <template #person-details="{ person, close }">
+          <PersonEvidenceCard :key="person.id" :event="person" @close="close" />
+        </template>
+        <template #stage-overlay="{ width, height, bottomInset }">
+          <PoseStagePanels
+            v-model:minimap-open="minimapOpen"
+            v-model:camera-open="cameraOpen"
+            v-model:camera-enlarged="cameraEnlarged"
+            :width="width" :height="height" :bottom-inset="bottomInset" :overlay-opacity="overlayOpacity"
+          >
+            <template #minimap>
+              <SlamMap
+                :connected="Boolean(grid)"
+                :map-data="grid"
+                :inspection-route="inspectionRoute"
+                pose-source="map"
+                :map-pose="pose"
+                :manual-actions="false"
+                :content-opacity="overlayOpacity"
+                view-controls
+                compact
+              />
+            </template>
+          </PoseStagePanels>
+        </template>
+      </SlamScene3D>
+      <PersonEventsPanel class="pose-demo-events" :events="people" />
     </div>
 
     <div v-else class="pose-demo-state card" :role="phase === 'error' ? 'alert' : 'status'">
@@ -75,15 +94,22 @@
 </template>
 
 <script setup>
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import SlamScene3D from '../../components/SlamScene3D.vue'
 import SlamMap from '../../components/SlamMap.vue'
 import UiIcon from '../../components/UiIcon.vue'
+import PersonEvidenceCard from './PersonEvidenceCard.vue'
+import PersonEventsPanel from './PersonEventsPanel.vue'
+import PoseStagePanels from './PoseStagePanels.vue'
 import { usePoseDemo } from './usePoseDemo.js'
 
-const { maps, activeId, grid, cloud, pose, inspectionRoute, phase, error, playing, selectMap, togglePlayback, restart } = usePoseDemo()
+const { maps, activeId, grid, cloud, pose, inspectionRoute, people, phase, error, playing, selectMap, togglePlayback, restart } = usePoseDemo()
 const isReady = computed(() => phase.value === 'ready' && Boolean(grid.value && cloud.value))
 const heading = computed(() => Number.isFinite(pose.value?.yaw) ? (pose.value.yaw * 180 / Math.PI).toFixed(1) : '—')
+const minimapOpen = ref(true)
+const cameraOpen = ref(false)
+const cameraEnlarged = ref(false)
+const overlayOpacity = 0.8
 
 function formatCoordinate(value) {
   return Number.isFinite(value) ? value.toFixed(2) : '—'
@@ -193,12 +219,16 @@ function retry() {
 
 .pose-demo-views {
   display: grid;
-  flex: 1 0 auto;
-  grid-template-columns: minmax(0, 1.14fr) minmax(0, 1fr);
+  flex: 1 0 0;
+  min-height: 500px;
+  grid-template-columns: minmax(0, 1fr) clamp(232px, 21%, 320px);
   gap: 14px;
 }
 
-.pose-demo-view { min-width: 0; min-height: clamp(370px, calc(100dvh - 230px), 780px); }
+.pose-demo-view { min-width: 0; min-height: 410px; }
+
+.pose-demo-events { min-width: 0; align-self: start; }
+.pose-demo-events :deep(.events-list) { max-height: min(22rem, 55dvh); }
 
 .pose-demo-state {
   display: flex;
@@ -224,9 +254,12 @@ function retry() {
 
 .pose-demo-state p { color: var(--text-secondary); font-size: var(--text-sm); overflow-wrap: anywhere; }
 
-@media (max-width: 1050px) {
-  .pose-demo-views { grid-template-columns: minmax(0, 1fr); }
-  .pose-demo-view { min-height: 390px; }
+@media (max-width: 880px) {
+  .pose-demo-views {
+    flex: 1 0 auto;
+    min-height: 0;
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 @media (max-width: 570px) {
@@ -235,5 +268,13 @@ function retry() {
   .demo-controls { flex-basis: 100%; }
   .demo-select { width: 100%; }
   .pose-readout { width: 100%; }
+}
+
+@media (max-width: 460px) {
+  .pose-demo-view :deep(.inspection-route-legend) {
+    max-width: calc(100% - 180px);
+    flex-wrap: wrap;
+    gap: 4px 6px;
+  }
 }
 </style>

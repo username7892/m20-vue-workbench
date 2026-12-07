@@ -9,6 +9,8 @@ import { generateScene, mapToWorld, simulateScan, worldToMap } from './generateS
 import { mapAppearance, pointCloudColorStops } from './mapAppearance.js'
 import { archivedCells, archivedRasterCanvas } from './archivedRaster.js'
 import { simulatedRasterCanvas } from './rasterCanvas.js'
+import { createInspectionRouteLabels } from '../../pose-demo/components/inspectionRouteLabels.js'
+import { createPersonMarkers3D } from '../../pose-demo/components/personMarker3D.js'
 
 const defaults = { grid: true, plan: false, rasterFloor: false, scan: false, cloud: true, route: true, robot: true }
 
@@ -179,19 +181,73 @@ function pointMesh(map, source, live) {
   return { points, count: size / 3 }
 }
 
-function routeGroup(map, route, palette) {
+function waypointDots(positions) {
+  const canvas = document.createElement('canvas')
+  canvas.width = canvas.height = 32
+  const ctx = canvas.getContext('2d')
+  if (!ctx) return null
+  ctx.beginPath()
+  ctx.arc(16, 16, 14, 0, Math.PI * 2)
+  ctx.fillStyle = '#172134'
+  ctx.fill()
+  ctx.strokeStyle = '#fff2d9'
+  ctx.lineWidth = 2
+  ctx.stroke()
+  ctx.beginPath()
+  ctx.arc(16, 16, 8, 0, Math.PI * 2)
+  ctx.fillStyle = '#ffbd4b'
+  ctx.fill()
+
+  const texture = new CanvasTexture(canvas)
+  texture.colorSpace = SRGBColorSpace
+  const geometry = new BufferGeometry().setFromPoints(positions)
+  const dots = new Points(geometry, new PointsMaterial({
+    map: texture, size: 14, sizeAttenuation: false, transparent: true,
+    depthTest: false, depthWrite: false, fog: false, toneMapped: false,
+  }))
+  dots.renderOrder = 6
+  return dots
+}
+
+function routeGroup(map, route, palette, emphasizeRoute) {
   const result = new Group()
-  const coordinates = (route ?? []).filter(point => Number.isFinite(point.x) && Number.isFinite(point.y))
-    .map(point => worldToMap(map, point.x, point.y))
+  const coordinates = (route ?? []).flatMap((point, index) => {
+    if (!Number.isFinite(point?.x) || !Number.isFinite(point?.y)) return []
+    const { x, y } = worldToMap(map, point.x, point.y)
+    return [{ x, y, number: point.routeIndex ?? index + 1 }]
+  })
   if (!coordinates.length) return result
+  const elevation = emphasizeRoute ? .3 : .28
+  const positions = coordinates.map(point => new Vector3(point.x, elevation, -point.y))
   const size = Math.max(.18, Math.max(map.width, map.height) / 255)
   if (coordinates.length > 1) {
-    const positions = coordinates.map(point => new Vector3(point.x, .28, -point.y))
     const geometry = new BufferGeometry().setFromPoints(positions)
     const material = coloredMaterial(LineDashedMaterial, palette, 'route', { dashSize: size * 3, gapSize: size * 1.8 })
     const path = new Line(geometry, material)
+    if (emphasizeRoute) {
+      material.transparent = true
+      material.depthTest = false
+      material.depthWrite = false
+      material.fog = false
+      path.renderOrder = 5
+    }
     path.computeLineDistances()
     result.add(path)
+  }
+  if (emphasizeRoute) {
+    const sites = new Map()
+    coordinates.forEach(({ x, y, number }, index) => {
+      const key = `${x},${y}`
+      const site = sites.get(key) ?? { position: positions[index], entries: [], visited: false }
+      site.entries.push({ number, visited: false })
+      sites.set(key, site)
+    })
+    const labels = createInspectionRouteLabels(result, size * 1.5)
+    labels.update(sites)
+    result.userData.layoutLabels = labels.layout
+    const dots = waypointDots(positions)
+    if (dots) result.add(dots)
+    return result
   }
   const ring = new RingGeometry(size * .6, size, 22).rotateX(-Math.PI / 2)
   const material = coloredMaterial(MeshBasicMaterial, palette, 'route', { side: DoubleSide })
@@ -224,6 +280,39 @@ function compassMark(palette, role) {
   return marker
 }
 
+function draftCompassMark() {
+  const marker = new Group()
+  const arrow = new Shape()
+  arrow.moveTo(47, 0)
+  arrow.lineTo(28, 13)
+  arrow.lineTo(28, 5)
+  arrow.lineTo(3, 5)
+  arrow.lineTo(3, -5)
+  arrow.lineTo(28, -5)
+  arrow.lineTo(28, -13)
+  arrow.closePath()
+  const geometry = new ShapeGeometry(arrow).rotateX(-Math.PI / 2)
+  const border = new MeshBasicMaterial({ color: '#071522', side: DoubleSide, depthTest: false, depthWrite: false, transparent: true, fog: false })
+  const fill = border.clone()
+  fill.color.set('#74dbef')
+  const highlight = border.clone()
+  highlight.color.set('#effbff')
+
+  const outline = new Mesh(geometry.clone(), border)
+  outline.scale.set(1.11, 1, 1.26)
+  outline.position.x = -1
+  const edge = new Mesh(geometry.clone(), highlight)
+  edge.scale.set(1.04, 1, 1.11)
+  const shaft = new Mesh(geometry, fill)
+  const anchor = new Mesh(new RingGeometry(4, 8.5, 28).rotateX(-Math.PI / 2), border.clone())
+  const anchorRing = new Mesh(new RingGeometry(5, 7, 28).rotateX(-Math.PI / 2), highlight.clone())
+  for (const [index, part] of [outline, edge, shaft, anchor, anchorRing].entries()) {
+    part.renderOrder = 11 + index
+    marker.add(part)
+  }
+  return marker
+}
+
 function scanGroup(map, structures, pose, palette) {
   const result = new Group()
   if (!pose || !structures.length) return result
@@ -242,7 +331,7 @@ function scanGroup(map, structures, pose, palette) {
   return result
 }
 
-export function createPointCloudRenderer(container, callbacks) {
+export function createPointCloudRenderer(container, callbacks, { emphasizeRoute = false } = {}) {
   let theme = mapAppearance('dark')
   let palette = theme.cloud
   let isLight = false
@@ -271,7 +360,7 @@ export function createPointCloudRenderer(container, callbacks) {
   const ray = new Raycaster()
   const location = new Vector3()
   const robot = compassMark(palette, 'robot')
-  const target = compassMark(palette, 'draft')
+  const target = draftCompassMark()
   robot.visible = target.visible = false
   scene.add(robot, target)
 
@@ -283,6 +372,8 @@ export function createPointCloudRenderer(container, callbacks) {
   let archiveGrid = null
   let archiveBounds = null
   let route = []
+  let people = []
+  let personMarkers
   let pose = null
   let grid
   let plan
@@ -299,10 +390,15 @@ export function createPointCloudRenderer(container, callbacks) {
   let cursorDirty = false
   let lastCursor = null
   let press = null
+  let pickedPose = null
+  let draftPose
   let halfWidth = 20
   let halfHeight = 20
   let topView = false
+  let topDrag = null
   let orbitMoved = false
+  let viewportWidth = 0
+  let viewportHeight = 0
 
   function requestFrame() {
     if (!graphicsAvailable || frameJob) return
@@ -318,7 +414,10 @@ export function createPointCloudRenderer(container, callbacks) {
     const render = renderPending
     if (render) {
       // OrbitControls can raise a change event here. Hold the RAF slot until the frame is done.
-      renderPending = controls.update()
+      renderPending = !topView && !picking && controls.update()
+      path?.userData.layoutLabels?.(camera, viewportWidth, viewportHeight)
+      personMarkers?.fitToViewport(camera, viewportWidth, viewportHeight, undefined, personObstacles)
+      if (target.visible && viewportWidth > 0) target.scale.setScalar((camera.right - camera.left) / (camera.zoom * viewportWidth))
       renderer.render(scene, camera)
     }
     if (cursorDirty || (render && pointerEvent)) {
@@ -344,6 +443,8 @@ export function createPointCloudRenderer(container, callbacks) {
   function resize() {
     const { width, height } = container.getBoundingClientRect()
     if (width < 1 || height < 1) return
+    viewportWidth = width
+    viewportHeight = height
     renderer.setSize(width, height, false)
     const aspect = width / height
     const vertical = Math.max(halfHeight, halfWidth / aspect) * 1.16
@@ -357,8 +458,9 @@ export function createPointCloudRenderer(container, callbacks) {
 
   function look(topDown) {
     if (!map) return
-    clearMomentum()
-    topView = topDown
+    if (!topView && !picking) clearMomentum()
+    setTopView(topDown)
+    topDrag = null
     orbitMoved = false
     const mapExtent = Math.max(map.width, map.height)
     const size = archiveBounds?.size ?? new Vector3(map.width, generated?.top ?? Math.max(1, mapExtent * .07), map.height)
@@ -367,11 +469,17 @@ export function createPointCloudRenderer(container, callbacks) {
     if (topDown) center.y = 0
     controls.target.copy(center)
     camera.position.copy(center)
-    if (topDown) camera.position.add(new Vector3(0, extent * 1.5, extent * .00001))
+    if (topDown) camera.position.y += extent * 1.5
     else camera.position.add(new Vector3(extent * .39, extent * .69, extent * .82))
     camera.zoom = 1
     camera.far = Math.max(1800, extent * 8)
-    controls.update()
+    if (topDown) {
+      camera.up.set(0, 0, -1)
+      camera.lookAt(center)
+    } else {
+      camera.up.set(0, 1, 0)
+      controls.update()
+    }
     camera.updateMatrixWorld()
     const right = new Vector3().setFromMatrixColumn(camera.matrixWorld, 0)
     const upward = new Vector3().setFromMatrixColumn(camera.matrixWorld, 1)
@@ -379,6 +487,22 @@ export function createPointCloudRenderer(container, callbacks) {
     halfWidth = Math.max(2, projected(right) / 2)
     halfHeight = Math.max(2, projected(upward) / 2)
     resize()
+  }
+
+  function setTopView(value) {
+    if (topView === value) return
+    topView = value
+    callbacks.topView?.(value)
+  }
+
+  function exitTopViewForOrbit() {
+    const distance = camera.position.distanceTo(controls.target)
+    const offset = new Vector3().setFromSphericalCoords(distance, Math.PI / 7, controls.getAzimuthalAngle())
+    camera.up.set(0, 1, 0)
+    camera.position.copy(controls.target).add(offset)
+    setTopView(false)
+    controls.update()
+    draw()
   }
 
   function updateScan() {
@@ -412,6 +536,49 @@ export function createPointCloudRenderer(container, callbacks) {
     marker.scale.setScalar(Math.max(.7, Math.min(3, Math.max(map.width, map.height) / 62)))
   }
 
+  function updateMarkers() {
+    const draft = picking ? press?.pose ?? pickedPose ?? draftPose : null
+    target.visible = Boolean(draft)
+    if (draft) setMarker(target, draft)
+    robot.visible = Boolean(pose) && options.robot
+  }
+
+  function personObstacles() {
+    if (!container.parentElement) return []
+    const stage = container.getBoundingClientRect()
+    return Array.from(container.parentElement.querySelectorAll('[data-scene-obstacle]')).flatMap(element => {
+      const { left, top, right, bottom, width, height } = element.getBoundingClientRect()
+      return width && height ? [{
+        kind: element.dataset.sceneObstacle,
+        left: left - stage.left, top: top - stage.top, right: right - stage.left, bottom: bottom - stage.top,
+      }] : []
+    })
+  }
+
+  function updatePeople() {
+    if (map && people.length && !personMarkers) {
+      personMarkers = createPersonMarkers3D()
+      scene.add(personMarkers.group)
+    }
+    personMarkers?.update(map ? people.map(person => {
+      const local = worldToMap(map, person.x, person.y)
+      return { ...person, x: local.x, y: person.z ?? 0, z: -local.y }
+    }) : [])
+  }
+
+  function setPeople(value) {
+    people = value ?? []
+    updatePeople()
+    draw()
+  }
+
+  function setDraftPose(value) {
+    draftPose = value
+    if (value !== undefined) pickedPose = null
+    updateMarkers()
+    draw()
+  }
+
   function followNow() {
     if (!map || !pose) return
     const local = worldToMap(map, pose.x, pose.y)
@@ -430,7 +597,7 @@ export function createPointCloudRenderer(container, callbacks) {
   function setRoute(value) {
     route = value
     dispose(path)
-    path = map ? routeGroup(map, route, palette) : null
+    path = map ? routeGroup(map, route, palette, emphasizeRoute) : null
     if (path) {
       path.visible = options.route
       scene.add(path)
@@ -440,7 +607,7 @@ export function createPointCloudRenderer(container, callbacks) {
 
   function setPose(value) {
     pose = value
-    robot.visible = Boolean(value) && options.robot
+    updateMarkers()
     if (value) setMarker(robot, value)
     else setFollowing(false)
     if (following) followNow()
@@ -455,7 +622,7 @@ export function createPointCloudRenderer(container, callbacks) {
     if (plan) plan.visible = options.plan
     if (path) path.visible = options.route
     if (points) points.visible = options.cloud
-    robot.visible = Boolean(pose) && options.robot
+    updateMarkers()
     if (previous.scan !== options.scan) updateScan()
     if (previous.rasterFloor !== options.rasterFloor
       || ((map?.archived || options.rasterFloor) && previous.clean !== options.clean)) updatePlan()
@@ -494,6 +661,7 @@ export function createPointCloudRenderer(container, callbacks) {
     ])
     const changed = mapSignature !== signature
     map = value
+    if (changed) updatePeople()
     mapSignature = signature
     const oldCloud = live
     const cloudChanged = oldCloud !== (cloud ?? null)
@@ -508,9 +676,10 @@ export function createPointCloudRenderer(container, callbacks) {
       points = plan = grid = path = null
       generated = null
       archiveGrid = archiveBounds = null
-      robot.visible = false
-      target.visible = false
-      press = null
+      clearPress()
+      pickedPose = null
+      robot.visible = target.visible = false
+      setTopView(false)
       updateScan()
       callbacks.count(0)
       draw()
@@ -522,8 +691,8 @@ export function createPointCloudRenderer(container, callbacks) {
       scene.add(grid)
       const extent = Math.max(map.width, map.height)
       scene.fog = new FogExp2(palette.background, .19 / extent)
-      target.visible = false
-      press = null
+      clearPress()
+      pickedPose = null
       generated = null
     }
     if (changed || (cloudChanged && !map.archived)) generated = !map.archived && !live ? generateScene(map) : null
@@ -565,6 +734,7 @@ export function createPointCloudRenderer(container, callbacks) {
     const localY = -location.z
     return {
       screen: { x, y },
+      local: { x: location.x, y: localY },
       world: mapToWorld(map, location.x, localY),
       within: location.x >= 0 && location.x <= map.width && localY >= 0 && localY <= map.height,
     }
@@ -576,45 +746,126 @@ export function createPointCloudRenderer(container, callbacks) {
     requestFrame()
   }
 
+  function panOnPlane(event, anchor) {
+    const location = pointerOnMap(event)?.local
+    if (!location) return
+    const translation = new Vector3(anchor.x - location.x, 0, location.y - anchor.y)
+    camera.position.add(translation)
+    controls.target.add(translation)
+    orbitMoved = true
+  }
+
   function updateDrag(event) {
     updateCursor(event)
     if (!press || press.id !== event.pointerId) return
+    if (event.type === 'pointermove' && event.buttons !== (press.kind === 'pan' ? 2 : 1)) {
+      cancelPress()
+      return
+    }
+    if (press.kind === 'pan') {
+      panOnPlane(event, press.anchor)
+      draw()
+      return
+    }
     const result = pointerOnMap(event)
     if (!result) return
     if (Math.hypot(result.screen.x - press.start.x, result.screen.y - press.start.y) > 4) {
       press.pose.yaw = Math.atan2(result.world.y - press.pose.y, result.world.x - press.pose.x)
     }
-    setMarker(target, press.pose)
+    updateMarkers()
     draw()
   }
 
   const canvas = renderer.domElement
-  canvas.addEventListener('pointerdown', event => {
-    if (!picking || event.button !== 0 || press) return
-    const result = pointerOnMap(event)
-    if (!result?.within) return
-    press = { id: event.pointerId, start: result.screen, pose: { ...result.world, yaw: pose?.yaw ?? 0 } }
-    canvas.setPointerCapture(event.pointerId)
-    setMarker(target, press.pose)
-    target.visible = true
+  function clearPress() {
+    const id = press?.id
+    if (press?.kind === 'pan') canvas.style.cursor = ''
+    press = null
+    if (id !== undefined && canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id)
+  }
+
+  function cancelPress() {
+    clearPress()
+    updateMarkers()
     draw()
+  }
+
+  canvas.addEventListener('pointerdown', event => {
+    if (!picking && !topView) return
+    if (!picking && !press && !topDrag && event.button === 0 && !event.shiftKey && !event.ctrlKey && !event.metaKey) {
+      topDrag = { id: event.pointerId, x: event.clientX, y: event.clientY }
+      return
+    }
+    // Handle floor-plane gestures without letting OrbitControls rotate or pan the camera.
+    event.stopImmediatePropagation()
+    if (!graphicsAvailable || ![1, 2].includes(event.buttons) || ![0, 2].includes(event.button) || press) return
+    if (!picking && event.button !== 2) return
+    const result = pointerOnMap(event)
+    if (!result || (event.button === 0 && !result.within)) return
+    if (event.button === 2) {
+      press = { kind: 'pan', id: event.pointerId, anchor: result.local }
+      canvas.style.cursor = 'grabbing'
+    } else {
+      const yaw = pickedPose?.yaw ?? draftPose?.yaw ?? pose?.yaw ?? 0
+      press = { kind: 'pose', id: event.pointerId, start: result.screen, pose: { ...result.world, yaw } }
+    }
+    canvas.setPointerCapture(event.pointerId)
+    updateMarkers()
+    draw()
+  }, { ...eventOptions, capture: true })
+  canvas.addEventListener('mousedown', event => {
+    if (press && event.buttons !== (press.kind === 'pan' ? 2 : 1)) cancelPress()
   }, eventOptions)
+  canvas.addEventListener('wheel', event => {
+    if (!picking && !topView) return
+    event.preventDefault()
+    event.stopImmediatePropagation()
+    if (!graphicsAvailable || press?.kind === 'pose') return
+    const anchor = pointerOnMap(event)?.local
+    if (!anchor) return
+    const delta = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? viewportHeight : 1)
+    camera.zoom = MathUtils.clamp(camera.zoom * Math.exp(-delta * .0013), controls.minZoom, controls.maxZoom)
+    camera.updateProjectionMatrix()
+    panOnPlane(event, anchor)
+    updateCursor(event)
+    draw()
+  }, { ...eventOptions, capture: true, passive: false })
+  canvas.addEventListener('contextmenu', event => {
+    if (picking || topView) event.preventDefault()
+  }, eventOptions)
+  canvas.addEventListener('pointermove', event => {
+    if (!topView || picking || press || !event.buttons) return
+    if (!topDrag || event.pointerId !== topDrag.id || event.buttons !== 1
+      || Math.hypot(event.clientX - topDrag.x, event.clientY - topDrag.y) <= 4) {
+      updateCursor(event)
+      event.stopPropagation()
+      return
+    }
+    topDrag = null
+    exitTopViewForOrbit()
+  }, { ...eventOptions, capture: true })
   canvas.addEventListener('pointermove', updateDrag, eventOptions)
   canvas.addEventListener('pointerleave', () => updateCursor(null), eventOptions)
   for (const name of ['pointerup', 'pointercancel', 'lostpointercapture']) {
     canvas.addEventListener(name, event => {
+      if (topDrag?.id === event.pointerId) topDrag = null
       if (!press || press.id !== event.pointerId) return
-      if (name === 'pointerup') {
+      const completed = name === 'pointerup' && event.button === (press.kind === 'pan' ? 2 : 0)
+      const completedPose = completed && press.kind === 'pose'
+      if (completed) {
         updateDrag(event)
-        callbacks.picked(press.pose)
+        if (completedPose) pickedPose = press.pose
       }
-      press = null
-      target.visible = false
+      clearPress()
+      updateMarkers()
+      if (completedPose) callbacks.picked(pickedPose)
       draw()
     }, eventOptions)
   }
   canvas.addEventListener('webglcontextlost', event => {
     event.preventDefault()
+    clearPress()
+    updateMarkers()
     graphicsAvailable = false
     cancelAnimationFrame(frameJob)
     frameJob = 0
@@ -635,13 +886,16 @@ export function createPointCloudRenderer(container, callbacks) {
   resize()
 
   return {
-    setMap, setLayers, setAppearance, setCloudStyle, setPose, setRoute,
+    setMap, setLayers, setAppearance, setCloudStyle, setPose, setDraftPose, setRoute, setPeople,
     setPicking(value) {
+      if (picking === value) return
+      if (value && !topView) clearMomentum()
       picking = value
-      controls.enableRotate = !value
-      controls.enableDamping = !value
-      press = null
-      target.visible = false
+      controls.enabled = !value
+      topDrag = null
+      clearPress()
+      pickedPose = null
+      updateMarkers()
       if (value) {
         setFollowing(false)
         look(true)
@@ -653,11 +907,13 @@ export function createPointCloudRenderer(container, callbacks) {
     follow() {
       setFollowing(!following && Boolean(pose) && !picking)
       if (following) {
-        const position = camera.position.clone()
-        const center = controls.target.clone()
-        clearMomentum()
-        camera.position.copy(position)
-        controls.target.copy(center)
+        if (!topView) {
+          const position = camera.position.clone()
+          const center = controls.target.clone()
+          clearMomentum()
+          camera.position.copy(position)
+          controls.target.copy(center)
+        }
         followNow()
       }
       draw()
@@ -669,6 +925,7 @@ export function createPointCloudRenderer(container, callbacks) {
       cancelAnimationFrame(frameJob)
       observer.disconnect()
       controls.dispose()
+      personMarkers?.dispose()
       for (const child of [...scene.children]) dispose(child)
       renderer.dispose()
       renderer.forceContextLoss()

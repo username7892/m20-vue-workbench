@@ -1,0 +1,150 @@
+<script setup lang="ts">
+import { computed, inject, onMounted, ref, watch } from 'vue'
+import { request } from './api'
+import { consoleKey } from './store'
+import type { PatrolSchedule } from './types'
+
+const store=inject(consoleKey)!
+const routeId=ref(''),minutes=ref<string|number>('5'),siteConfirmed=ref(false),dirty=ref(false),pending=ref(false)
+const localError=ref(''),localMessage=ref('')
+const states:Record<string,string>={UNCONFIGURED:'未配置',DISABLED:'已停用',READY:'准备首轮',STARTING:'正在启动',RUNNING:'本轮运行中',WAITING:'等待下轮',WAITING_MANUAL:'等待手动任务结束',PAUSED:'已暂停，需人工核实'}
+const reasons:Record<string,string>={NOT_CONFIGURED:'请先保存路线与间隔',CONFIGURED_REQUIRES_CONFIRMATION:'配置已保存，等待现场确认',RESTART_REQUIRES_CONFIRMATION:'服务重启后须重新确认',OPERATOR_DISABLED:'操作员已停用后续轮次',ROUTE_CHANGED:'路线版本已变化，核实后重新配置',MANUAL_TASK_ACTIVE:'手动任务优先，计划不会抢占',CONTROL_DISABLED:'运动控制未启用',START_FAILED:'首轮或下轮启动失败',STATE_UNKNOWN:'后端状态待核实',STOP_REQUESTED:'已请求停止',CONFIG_READ_FAILED:'配置读取失败'}
+function parse(value:unknown):PatrolSchedule {
+  if(!value||typeof value!=='object'||Array.isArray(value))throw new Error('周期计划响应不完整，结果未知')
+  const v=value as Record<string,unknown>
+  const nullableString=(item:unknown)=>item===null||typeof item==='string'
+  if(!nullableString(v.routeId)||!nullableString(v.nextRunAt)||!nullableString(v.lastTaskId)||!nullableString(v.reason)
+    ||!(v.routeVersion===null||typeof v.routeVersion==='number'&&Number.isSafeInteger(v.routeVersion)&&v.routeVersion>=0)
+    ||typeof v.intervalSeconds!=='number'||!Number.isSafeInteger(v.intervalSeconds)||v.intervalSeconds<0||v.intervalSeconds>86400
+    ||typeof v.enabled!=='boolean'||typeof v.state!=='string'||!Object.hasOwn(states,v.state)
+    ||v.routeId!==null&&(v.routeId===''||v.routeVersion===null||v.intervalSeconds<60)
+    ||v.nextRunAt!==null&&!Number.isFinite(Date.parse(v.nextRunAt as string)))
+    throw new Error('周期计划响应字段缺失或无效，结果未知；请刷新核实')
+  return {routeId:v.routeId as string|null,routeVersion:v.routeVersion as number|null,intervalSeconds:v.intervalSeconds,
+    enabled:v.enabled,state:v.state,nextRunAt:v.nextRunAt as string|null,lastTaskId:v.lastTaskId as string|null,reason:v.reason as string|null}
+}
+const saved=computed(()=>{
+  try{return parse(store.schedule.data)}catch{return null}
+})
+const route=computed(()=>store.routes.data?.find(item=>item.id===routeId.value))
+const savedRoute=computed(()=>store.routes.data?.find(item=>item.id===saved.value?.routeId))
+const validMinutes=computed(()=>String(minutes.value).trim()!==''&&Number.isInteger(Number(minutes.value))&&Number(minutes.value)>=1&&Number(minutes.value)<=1440)
+const unsaved=computed(()=>!saved.value||routeId.value!==saved.value.routeId||Number(minutes.value)*60!==saved.value.intervalSeconds)
+watch(()=>store.schedule.data,()=>{
+  if(!dirty.value&&saved.value){routeId.value=saved.value.routeId||'';minutes.value=String(saved.value.intervalSeconds?saved.value.intervalSeconds/60:5)}
+},{immediate:true})
+watch(()=>JSON.stringify([saved.value?.routeId,saved.value?.routeVersion,savedRoute.value?.version]),()=>{siteConfirmed.value=false})
+function sharedBlock() {
+  if(pending.value)return '请求处理中，请等待结果'
+  const reason=store.configurationBlock(true)
+  if(reason)return reason
+  if(store.schedule.loading||store.schedule.stale||store.schedule.error||!saved.value)return '周期计划服务未加载或状态已过期，请刷新核实'
+  if(store.routes.loading||store.routes.stale||store.routes.error)return '已保存路线列表未就绪，请刷新'
+  return ''
+}
+const saveBlock=computed(()=>sharedBlock()||(saved.value?.enabled||saved.value?.state==='STARTING'?'请先停用计划并等待本轮启动结束，再保存配置':!route.value?'请选择已保存路线':!validMinutes.value?'间隔须为 1–1440 的整数分钟':''))
+const enableBlock=computed(()=>{
+  const reason=sharedBlock();if(reason)return reason
+  if(store.configuration.uncertain||store.directOperation.uncertain||store.settingsOperation.uncertain)return '操作结果未知，请先核实'
+  if(store.mapSession.loading||store.mapSession.stale||!store.mapSession.data)return '建图状态未知，请刷新核实'
+  if(store.mapSession.data.mapping)return '正在建图或状态待核实，请先停止并保存'
+  if(!store.health.data?.controlEnabled)return '机器人运动控制未启用'
+  if(saved.value?.enabled||saved.value?.state==='STARTING')return '计划已启用或正在启动，请观察后端状态'
+  if(!saved.value?.routeId||!savedRoute.value)return '请先保存有效路线配置'
+  if(unsaved.value)return '表单有未保存更改，请先保存或恢复已保存配置'
+  if(!siteConfirmed.value)return '请先确认现场长期巡检安全条件'
+  return ''
+})
+const nextStep=computed(()=>{
+  if(store.schedule.loading||store.schedule.stale||!saved.value)return '刷新读取真实计划状态；在确认前不要重复启用。'
+  switch(saved.value.state){
+    case 'UNCONFIGURED':return '选择已保存路线及间隔，保存后再确认启用。'
+    case 'DISABLED':return '核实路线版本与现场条件后，可重新确认启用。'
+    case 'PAUSED':return '先核实下方暂停原因及机器人状态，不自动恢复；确认条件后重新启用。'
+    case 'WAITING_MANUAL':return '等待手动任务完成；计划不会抢占或重叠运行。'
+    case 'WAITING':return '等待后端到达下轮时间；停用可阻止后续轮次。'
+    default:return '观察当前任务与机器人反馈；停用仅阻止后续，不取消当前任务。'
+  }
+})
+async function write(kind:'save'|'enable') {
+  if(kind==='save'?saveBlock.value:enableBlock.value)return
+  const chosen=routeId.value,seconds=Number(minutes.value)*60
+  const fingerprint=JSON.stringify([saved.value,route.value?.version,savedRoute.value?.version])
+  const text=kind==='save'?`确认保存周期计划？\n路线：${route.value?.name} v${route.value?.version}\n每轮成功后间隔 ${minutes.value} 分钟。保存后保持停用，必须重新确认启用。`
+    :`确认启用并开始首轮？\n路线：${savedRoute.value?.name} v${savedRoute.value?.version}\n此后机器人将在每轮成功结束后等待 ${saved.value!.intervalSeconds/60} 分钟，再周期运动；关闭网页不会停止后端计划。请确认现场长期安全条件及操作员知情。`
+  if(!window.confirm(text))return
+  if((kind==='save'?saveBlock.value:enableBlock.value)||chosen!==routeId.value||seconds!==Number(minutes.value)*60||fingerprint!==JSON.stringify([saved.value,route.value?.version,savedRoute.value?.version]))return
+  pending.value=true;localError.value='';localMessage.value=''
+  try{
+    const result=await store.writeConfiguration(async()=>{
+      const value=parse(await request(kind==='save'?'/api/patrol/schedule':'/api/patrol/schedule/enable',{
+        method:kind==='save'?'PUT':'POST',body:JSON.stringify(kind==='save'?{routeId:chosen,intervalSeconds:seconds}:{siteConfirmed:true}),
+      }))
+      if(kind==='save'&&(value.enabled||value.routeId!==chosen||value.intervalSeconds!==seconds)||kind==='enable'&&!value.enabled)
+        throw new Error('周期计划响应与请求不一致，结果未知，请核实')
+      return value
+    },true)
+    if(result.ok){dirty.value=false;store.schedule.accept(result.value);siteConfirmed.value=false}
+  }finally{pending.value=false}
+}
+async function disable() {
+  // This safety operation is independent of the configuration lock. Never clear
+  // another operation's uncertainty merely because disabling later rounds worked.
+  if(pending.value||!window.confirm('确认请求停用后续周期？不取消当前任务；如当前机器人需立即停止，请使用现有停止控制。'))return
+  if(pending.value)return
+  pending.value=true;localError.value='';localMessage.value=''
+  try{
+    const value=parse(await request('/api/patrol/schedule/disable',{method:'POST'}))
+    if(value.enabled)throw new Error('停用响应仍为启用状态，结果未知')
+    store.schedule.accept(value);siteConfirmed.value=false
+    localMessage.value='服务器已确认停用后续轮次；不取消当前任务。'
+  }catch(error){
+    const detail=error instanceof Error?error.message:'未获得服务器结果'
+    localError.value=`停用未确认：${detail}；结果未知，请刷新并核实，不可视为已停止。`
+    store.markConfigurationUnknown('schedule',localError.value)
+    store.schedule.fail(new Error(localError.value))
+  }finally{pending.value=false}
+}
+function refresh(){void store.refresh().catch(error=>{localError.value=error instanceof Error?error.message:'刷新失败'})}
+function restore(){dirty.value=false;if(saved.value){routeId.value=saved.value.routeId||'';minutes.value=String(saved.value.intervalSeconds?saved.value.intervalSeconds/60:5)}siteConfirmed.value=false}
+function formatTime(value:string|null){return value?new Date(value).toLocaleString('zh-CN',{hour12:false}):'暂无安排'}
+onMounted(refresh)
+</script>
+
+<template>
+  <section class="schedule-panel" aria-label="周期巡检计划">
+    <h2>周期巡检</h2>
+    <p class="schedule-help">每轮成功完成后等待指定间隔再启动，不重叠运行。计划由后端执行，不依赖网页保持打开。</p>
+    <p v-if="store.schedule.loading||store.schedule.stale||!saved" class="schedule-warning" role="status">计划服务未加载或状态不可用，请刷新；不能据此认为计划已停用。</p>
+    <template v-else>
+      <div class="schedule-status" role="status"><strong>{{ states[saved.state] }}{{ saved.enabled?' · 计划已启用':'' }}</strong><span>已保存路线：{{ saved.routeId||'未配置' }} <template v-if="saved.routeVersion!==null">v{{ saved.routeVersion }}</template></span><span>下轮时间：{{ formatTime(saved.nextRunAt) }}</span><span>最近任务：{{ saved.lastTaskId||'暂无' }}</span></div>
+      <p v-if="saved.reason" class="schedule-warning">原因：{{ reasons[saved.reason]||'请根据后端原因核实' }} <code>{{ saved.reason }}</code></p>
+    </template>
+    <p v-if="store.schedule.error" class="schedule-error" role="alert">{{ store.schedule.error }}</p>
+    <p class="schedule-next">下一步：{{ nextStep }}</p>
+    <form @submit.prevent="write('save')">
+      <label>已保存路线<select v-model="routeId" data-testid="schedule-route" :disabled="pending" @change="dirty=true;siteConfirmed=false"><option value="">请选择已保存路线</option><option v-for="item in store.routes.data" :key="item.id" :value="item.id">{{ item.name }} · v{{ item.version }}</option></select></label>
+      <p v-if="store.routes.error" class="schedule-error">{{ store.routes.error }}</p>
+      <label>每轮成功后的间隔 / 分钟<input v-model="minutes" data-testid="schedule-minutes" type="number" min="1" max="1440" step="1" :disabled="pending" @input="dirty=true;siteConfirmed=false"></label>
+      <p class="schedule-help">保存后的计划处于停用状态，需要重新确认启用。已启用时请先停用，再保存。路线修改后需重新核实版本。</p>
+      <button type="submit" data-testid="schedule-save" :disabled="!!saveBlock" :title="saveBlock">保存计划配置</button>
+      <p v-if="saveBlock" class="schedule-help">{{ saveBlock }}</p>
+      <button v-if="unsaved&&saved?.routeId" type="button" :disabled="pending" @click="restore">恢复已保存配置</button>
+    </form>
+    <label class="schedule-site"><input v-model="siteConfirmed" data-testid="schedule-site" type="checkbox" :disabled="pending">我已核实现场长期巡检条件、路线安全、后续周期运动及人员知情。</label>
+    <button data-testid="schedule-enable" :disabled="!!enableBlock" :title="enableBlock" @click="write('enable')">确认启用并开始首轮</button>
+    <p v-if="enableBlock" class="schedule-help">{{ enableBlock }}</p>
+    <button data-testid="schedule-disable" class="schedule-disable" :disabled="pending" @click="disable">请求停用后续轮次</button>
+    <p class="schedule-help">停用不取消当前任务。即使其他操作结果未知，仍可尝试请求停用；必须收到有效响应才能确认。</p>
+    <p v-if="pending" role="status">请求处理中，请勿重复提交…</p>
+    <p v-if="localError||store.configuration.error" class="schedule-error" role="alert">{{ localError||store.configuration.error }}</p>
+    <p v-if="store.configuration.uncertain" class="schedule-warning" role="alert">操作结果未知，需读取服务器状态并人工核实；切换面板不会解除等待。</p>
+    <p v-if="localMessage" role="status">{{ localMessage }}</p>
+    <p v-else-if="store.configuration.message" role="status">{{ store.configuration.message }}</p>
+    <button :disabled="store.refreshing||pending" @click="refresh">刷新计划与任务状态</button>
+  </section>
+</template>
+
+<style scoped>
+.schedule-panel{min-width:0;font-size:13px;line-height:1.65;color:var(--ui-text,#dce8f2)}.schedule-panel h2{font-size:16px}.schedule-panel button,.schedule-panel select,.schedule-panel input:not([type=checkbox]){min-height:44px;width:100%;max-width:100%;font:inherit}.schedule-panel button{margin-top:8px;white-space:normal;overflow-wrap:anywhere;text-align:left}.schedule-panel form{border-top:1px solid var(--ui-line,#344553);padding-top:14px;margin-top:16px}.schedule-panel label{display:grid;gap:6px;margin-top:12px}.schedule-panel select,.schedule-panel input:not([type=checkbox]){min-width:0;background:var(--ui-surface,#152431);color:inherit;border:1px solid var(--ui-line,#466073);border-radius:5px;padding:8px}.schedule-help{font-size:12px;color:var(--ui-muted,#95aabd);overflow-wrap:anywhere}.schedule-status{display:grid;gap:4px;padding:12px;background:var(--ui-inset,#172735);border-left:3px solid var(--ui-accent,#4ac9b5);overflow-wrap:anywhere}.schedule-warning{color:var(--ui-warning,#e3b671);overflow-wrap:anywhere}.schedule-error{color:var(--ui-danger,#f2ab94);overflow-wrap:anywhere}.schedule-next{border-bottom:1px solid var(--ui-line,#344553);padding-bottom:12px}.schedule-panel .schedule-site{display:flex;align-items:flex-start;gap:10px;padding:12px 0;min-height:44px}.schedule-site input{width:20px;height:20px;flex-shrink:0;margin-top:2px;accent-color:var(--ui-accent,#4ac9b5)}.schedule-disable{border-color:var(--ui-danger-line,#9c6857)}code{font-size:11px;overflow-wrap:anywhere}
+</style>

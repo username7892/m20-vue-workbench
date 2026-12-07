@@ -9,8 +9,10 @@ const props = defineProps({
   waypoints: { type: Array, default: () => [] },
   appearance: { type: String, default: 'dark' },
   cloudStyle: { type: String, default: 'current' },
+  adjusting: Boolean,
+  adjustmentHint: { type: String, default: '' },
 })
-const emit = defineEmits(['point-pick'])
+const emit = defineEmits(['point-pick', 'point-right-pick'])
 const PointCloudStage = defineAsyncComponent(() => import('../map/PointCloudStage.vue'))
 const rasterStage = ref(null)
 const cloudStage = ref(null)
@@ -43,12 +45,15 @@ watch(() => props.map?.id, () => { cursor.value = null })
       </header>
       <div class="route-map-canvas" :class="{ 'route-map-unselected': !map }">
         <OccupancyStage v-if="rasterReady" ref="rasterStage" :map="map" :route="waypoints" :raster="raster ?? undefined"
-          :appearance="appearance" :layers="rasterLayers" point-picking @point-picked="emit('point-pick', $event)" @cursor="cursor = $event" />
+          :appearance="appearance" :layers="rasterLayers" :point-picking="!adjusting" :point-adjusting="adjusting"
+          @point-picked="emit('point-pick', $event)" @point-right-picked="emit('point-right-pick', $event)" @cursor="cursor = $event" />
         <p v-else-if="!map" class="route-map-message">选择巡检地图后查看栅格</p>
         <p v-else class="route-map-message" role="status">{{ rasterStatus === 'error' ? '无法读取该地图的栅格文件' : '正在加载栅格地图…' }}</p>
       </div>
       <footer class="route-map-footer">
-        <span v-if="rasterReady">点击设定点位 · 拖动平移 · 滚轮缩放</span>
+        <span v-if="rasterReady" :class="{ 'route-map-adjust-hint': adjusting }" role="status">
+          {{ adjusting ? adjustmentHint : '点击设定点位 · 拖动平移 · 滚轮缩放' }}
+        </span>
         <span v-if="cursor" class="route-map-coordinates">X {{ cursor.x.toFixed(2) }} · Y {{ cursor.y.toFixed(2) }} m</span>
       </footer>
     </section>
@@ -62,7 +67,7 @@ watch(() => props.map?.id, () => { cursor.value = null })
       </header>
       <div class="route-map-canvas" :class="{ 'route-map-unselected': !map }">
         <PointCloudStage v-if="sceneReady" ref="cloudStage" :map="map" :route="waypoints" :points="points ?? undefined"
-          :raster="raster ?? undefined" :appearance="appearance" :cloud-style="cloudStyle" :layers="cloudLayers" />
+          :raster="raster ?? undefined" :appearance="appearance" :cloud-style="cloudStyle" :layers="cloudLayers" emphasize-route />
         <p v-else-if="!map" class="route-map-message">选择巡检地图后查看点云</p>
         <p v-else class="route-map-message" role="status">{{ sceneMessages.join(' · ') }}</p>
       </div>
@@ -116,6 +121,10 @@ watch(() => props.map?.id, () => { cursor.value = null })
 }
 .route-map-coordinates {
   font-family: monospace;
+}
+.route-map-adjust-hint {
+  color: var(--accent);
+  font-weight: 650;
 }
 .route-map-canvas {
   display: grid;

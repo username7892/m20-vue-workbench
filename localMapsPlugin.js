@@ -90,47 +90,47 @@ async function sendAsset(response, directory, map, name) {
   }
 }
 
-export function localMapsPlugin() {
-  let root
+async function serve(root, path, response) {
+  const match = assetPath.exec(path)
+  if (path !== namespace + catalogName && !match) {
+    respondJson(response, 404, { error: '本地地图资源不存在' })
+    return
+  }
+  const directory = join(await realpath(root), 'local-maps')
+  const items = await readCatalog(directory)
+  if (!match) {
+    respondJson(response, 200, items)
+    return
+  }
+  const [, id, name] = match
+  const map = items.find(item => item.id === id)
+  if (map) await sendAsset(response, directory, map, name)
+  else respondJson(response, 404, { error: '本地地图资源不存在' })
+}
 
-  function install(server) {
-    server.middlewares.use((request, response, next) => {
-      const path = request.url?.split('?', 1)[0]
-      if (path !== '/local-maps' && !path?.startsWith(namespace)) return next()
-      if (request.method !== 'GET') {
-        response.setHeader('Allow', 'GET')
-        respondJson(response, 405, { error: '仅支持读取本地地图' })
-        return
-      }
-      void serve(path, response).catch(() => {
-        if (response.destroyed) return
-        if (response.headersSent) response.destroy()
-        else respondJson(response, 500, { error: '无法读取本地地图资源' })
-      })
+export function localMapsMiddleware(root) {
+  return (request, response, next) => {
+    const path = request.url?.split('?', 1)[0]
+    if (path !== '/local-maps' && !path?.startsWith(namespace)) return next()
+    if (request.method !== 'GET') {
+      response.setHeader('Allow', 'GET')
+      respondJson(response, 405, { error: '仅支持读取本地地图' })
+      return
+    }
+    void serve(root, path, response).catch(() => {
+      if (response.destroyed) return
+      if (response.headersSent) response.destroy()
+      else respondJson(response, 500, { error: '无法读取本地地图资源' })
     })
   }
+}
 
-  async function serve(path, response) {
-    const match = assetPath.exec(path)
-    if (path !== namespace + catalogName && !match) {
-      respondJson(response, 404, { error: '本地地图资源不存在' })
-      return
-    }
-    const directory = join(await realpath(root), 'local-maps')
-    const items = await readCatalog(directory)
-    if (!match) {
-      respondJson(response, 200, items)
-      return
-    }
-    const [, id, name] = match
-    const map = items.find(item => item.id === id)
-    if (map) await sendAsset(response, directory, map, name)
-    else respondJson(response, 404, { error: '本地地图资源不存在' })
+export function localMapsPlugin() {
+  const install = server => {
+    server.middlewares.use(localMapsMiddleware(server.config.root))
   }
-
   return {
     name: 'm20-local-maps',
-    configResolved(config) { root = config.root },
     configureServer: install,
     configurePreviewServer: install,
   }

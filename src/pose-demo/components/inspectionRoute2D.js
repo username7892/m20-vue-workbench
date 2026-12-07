@@ -49,7 +49,7 @@ function overlapArea(a, b) {
   return Math.max(0, width) * Math.max(0, height)
 }
 
-function drawMarkers(ctx, markers, scale) {
+function drawMarkerLabels(ctx, markers, scale, radius) {
   ctx.font = `700 ${11 / scale}px ui-monospace, monospace`
   ctx.textBaseline = 'middle'
   ctx.textAlign = 'left'
@@ -60,7 +60,6 @@ function drawMarkers(ctx, markers, scale) {
     top: -transform.f / scale,
     bottom: (ctx.canvas.height - transform.f) / scale
   }
-  const radius = 5.5 / scale
   const markerPadding = radius + 1 / scale
   const labelMargin = 4 / scale
   const textPadding = 2 / scale
@@ -122,12 +121,16 @@ function drawMarkers(ctx, markers, scale) {
       }
     })
   }
+}
 
+function drawMarkers(ctx, markers, scale, compact) {
+  const radius = (compact ? 3 : 5.5) / scale
+  if (!compact) drawMarkerLabels(ctx, markers, scale, radius)
+  ctx.lineWidth = (compact ? 1 : 2) / scale
   for (const { pixel, visited } of markers.values()) {
     const { x, y } = pixel
     ctx.fillStyle = visited ? '#34d982' : '#fbbf24'
     ctx.strokeStyle = visited ? '#127340' : '#1a140e'
-    ctx.lineWidth = 2 / scale
     ctx.beginPath()
     ctx.moveTo(x, y - radius)
     ctx.lineTo(x + radius, y)
@@ -139,7 +142,7 @@ function drawMarkers(ctx, markers, scale) {
   }
 }
 
-export function drawInspectionRoute2D(ctx, inspectionRoute, worldToPixel, scale, { showPath = true, showPoints = true } = {}) {
+export function drawInspectionRoute2D(ctx, inspectionRoute, worldToPixel, scale, { showPath = true, showPoints = true, compact = false } = {}) {
   const points = inspectionRoute?.points
   if ((!showPath && !showPoints) || !Array.isArray(points) || !points.length || !Number.isFinite(scale) || scale <= 0) return
 
@@ -197,6 +200,6 @@ export function drawInspectionRoute2D(ctx, inspectionRoute, worldToPixel, scale,
     strokeSegments(ctx, pendingSegments, pendingLine, scale)
     strokeSegments(ctx, visitedSegments, visitedLine, scale)
   }
-  if (showPoints) drawMarkers(ctx, markers, scale)
+  if (showPoints) drawMarkers(ctx, markers, scale, compact)
   ctx.restore()
 }

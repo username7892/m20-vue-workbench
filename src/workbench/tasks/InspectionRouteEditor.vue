@@ -1,7 +1,7 @@
 <script setup>
-import { computed, nextTick, reactive, ref } from 'vue'
-import { ArrowLeft, Plus, Save, Shield, Trash2, X } from 'lucide-vue-next'
-import { worldToMap } from '../map/generateScene.js'
+import { computed, nextTick, reactive, ref, watch } from 'vue'
+import { ArrowLeft, Crosshair, Plus, Save, Shield, Trash2 } from 'lucide-vue-next'
+import { mapContainsPoint } from '../map/generateScene.js'
 import RouteMapPicker from './RouteMapPicker.vue'
 
 const props = defineProps({
@@ -24,26 +24,45 @@ const pointOptions = [
 const routeName = ref(task?.name ?? '')
 const mapId = ref(task?.mapId ?? '')
 const selectedMap = computed(() => props.maps.find(map => map.id === mapId.value))
-const points = ref((task?.points ?? []).map((point, index) => ({
-  id: typeof point === 'object' && point?.id ? point.id : crypto.randomUUID(),
-  name: typeof point === 'string' ? point : point?.name || `点位 ${index + 1}`,
+const points = ref((task?.points ?? []).map(point => ({
+  id: point?.id || crypto.randomUUID(),
+  name: typeof point === 'string' ? point : point?.name ?? '',
   x: Number.isFinite(point?.x) ? point.x : null,
   y: Number.isFinite(point?.y) ? point.y : null,
   config: pointConfigFrom(point?.config),
 })))
 const legacyPoints = mapId.value ? [] : points.value.map(point => ({ ...point, x: null, y: null }))
 const mapDrafts = new Map()
-const pointId = ref('')
+const pointId = ref(null)
+const adjusting = ref(false)
+const adjustmentError = ref('')
+const selectedPointIds = ref(new Set())
 const pointsScroll = ref(null)
-const xInput = ref(null)
 const coordinates = reactive({ x: '', y: '' })
 const nextPointConfig = reactive(pointConfigFrom())
+const bulkRange = reactive({ start: '', end: '' })
+const bulkStatus = ref(null)
 const pointError = ref('')
 const saveError = ref('')
-const positionedPoints = computed(() => points.value.filter(point => containsPoint(selectedMap.value, point)))
-const editingPoint = computed(() => points.value.find(point => point.id === pointId.value))
-const activePointConfig = computed(() => editingPoint.value?.config ?? nextPointConfig)
-const coordinateFormat = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 3, useGrouping: false })
+const pointRows = computed(() => points.value.map((point, index) => ({
+  point,
+  label: pointLabel(index),
+  routeIndex: index + 1,
+  positioned: mapContainsPoint(selectedMap.value, point),
+})))
+const positionedPoints = computed(() => pointRows.value.filter(row => row.positioned).map(({ point, routeIndex }) => ({
+  x: point.x, y: point.y, routeIndex, selected: adjusting.value && point.id === pointId.value,
+})))
+const repositioning = computed(() => pointRows.value.find(row => row.point.id === pointId.value))
+const allPointsSelected = computed(() => points.value.length > 0 && selectedPointIds.value.size === points.value.length)
+const somePointsSelected = computed(() => selectedPointIds.value.size > 0 && !allPointsSelected.value)
+const adjustmentHint = computed(() => adjustmentError.value || (repositioning.value
+  ? `已选 ${repositioning.value.label}，右键点击新位置。`
+  : '右键点击点位标记，选中要调整的点位。'))
+
+watch(() => positionedPoints.value.length, count => {
+  if (!count && adjusting.value) stopAdjustment()
+})
 
 function pointConfigFrom(saved) {
   const config = { obstacleAvoidance: saved?.obstacleAvoidance !== false }
@@ -53,19 +72,16 @@ function pointConfigFrom(saved) {
   return config
 }
 
-function describePointConfig(config) {
-  return pointOptions.map(({ key, options }) => options.find(([value]) => value === config[key])[1]).join(' · ')
+function pointLabel(index) {
+  return `P${index + 1}`
 }
 
-function containsPoint(map, point) {
-  if (!map || !Number.isFinite(point.x) || !Number.isFinite(point.y)) return false
-  const { x, y } = worldToMap(map, point.x, point.y)
-  const tolerance = 1e-7
-  return x >= -tolerance && y >= -tolerance && x <= map.width + tolerance && y <= map.height + tolerance
+function savedPointName(name, label) {
+  const value = typeof name === 'string' ? name.trim() : ''
+  return value && !/^(?:P[1-9]\d*|点位\s+[1-9]\d*)$/u.test(value) ? name : label
 }
 
-function resetCoordinateEditor() {
-  pointId.value = ''
+function clearNewCoordinates() {
   coordinates.x = ''
   coordinates.y = ''
   pointError.value = ''
@@ -76,61 +92,113 @@ function selectMap(id) {
   if (mapId.value) mapDrafts.set(mapId.value, points.value)
   mapId.value = id
   points.value = mapDrafts.get(id) ?? legacyPoints.map(point => ({ ...point, config: { ...point.config } }))
+  stopAdjustment()
+  selectedPointIds.value.clear()
   saveError.value = ''
-  resetCoordinateEditor()
+  clearNewCoordinates()
   Object.assign(nextPointConfig, pointConfigFrom())
+  bulkRange.start = ''
+  bulkRange.end = ''
+  bulkStatus.value = null
 }
 
-function setPoint(point) {
-  if (!containsPoint(selectedMap.value, point)) {
+function addPoint(point) {
+  if (!mapContainsPoint(selectedMap.value, point)) {
     pointError.value = '点位超出当前地图范围，请重新设定。'
     return
   }
-  if (editingPoint.value) {
-    editingPoint.value.x = point.x
-    editingPoint.value.y = point.y
-  } else {
-    let number = points.value.length + 1
-    const names = new Set(points.value.map(item => item.name))
-    while (names.has(`点位 ${number}`)) number++
-    points.value.push({ id: crypto.randomUUID(), name: `点位 ${number}`, ...point, config: { ...nextPointConfig } })
-    Object.assign(nextPointConfig, pointConfigFrom())
-    void nextTick(() => {
-      const scroller = pointsScroll.value
-      if (scroller) scroller.scrollTop = scroller.scrollHeight
-    })
-  }
+  points.value.push({ id: crypto.randomUUID(), name: '', ...point, config: { ...nextPointConfig } })
+  stopAdjustment()
   saveError.value = ''
-  resetCoordinateEditor()
+  bulkStatus.value = null
+  clearNewCoordinates()
+  void nextTick(() => {
+    const scroller = pointsScroll.value
+    if (scroller) scroller.scrollTop = scroller.scrollHeight
+  })
 }
 
-function pickPoint({ x, y }) {
+function mapLocation({ x, y }) {
+  const location = { x, y }
+  if (!mapContainsPoint(selectedMap.value, location)) return location
   const rounded = { x: Number(x.toFixed(3)), y: Number(y.toFixed(3)) }
-  setPoint(containsPoint(selectedMap.value, rounded) ? rounded : { x, y })
+  return mapContainsPoint(selectedMap.value, rounded) ? rounded : location
+}
+
+function pickPoint(point) {
+  if (!adjusting.value) addPoint(mapLocation(point))
+}
+
+function rightPickPoint({ x, y, routeIndex, within }) {
+  if (!adjusting.value) return
+  if (!repositioning.value) {
+    const row = pointRows.value[routeIndex - 1]
+    if (!within || !row?.positioned) {
+      adjustmentError.value = '请右键点击已有的点位标记。'
+      return
+    }
+    pointId.value = row.point.id
+    adjustmentError.value = ''
+    return
+  }
+  if (!within || !mapContainsPoint(selectedMap.value, { x, y })) {
+    adjustmentError.value = `新位置超出地图范围。请在图内右键移动 ${repositioning.value.label}。`
+    return
+  }
+  Object.assign(repositioning.value.point, mapLocation({ x, y }))
+  pointId.value = null
+  adjustmentError.value = ''
+  saveError.value = ''
 }
 
 function enterCoordinates() {
-  const x = Number(coordinates.x)
-  const y = Number(coordinates.y)
-  if (coordinates.x === '' || coordinates.y === '' || !Number.isFinite(x) || !Number.isFinite(y)) {
+  const { x, y } = coordinates
+  if (!Number.isFinite(x) || !Number.isFinite(y)) {
     pointError.value = '请输入有效的 X、Y 坐标。'
     return
   }
-  setPoint({ x, y })
+  addPoint({ x, y })
 }
 
-function editCoordinates(point, focus = false) {
-  pointId.value = point.id
-  coordinates.x = point.x ?? ''
-  coordinates.y = point.y ?? ''
-  pointError.value = ''
-  if (focus) void nextTick(() => xInput.value?.focus())
+function stopAdjustment() {
+  adjusting.value = false
+  pointId.value = null
+  adjustmentError.value = ''
+}
+
+function toggleAdjustment() {
+  if (adjusting.value) stopAdjustment()
+  else if (positionedPoints.value.length) adjusting.value = true
+}
+
+function applyBulkConfig() {
+  if (!points.value.length) return
+  const { start, end } = bulkRange
+  if (!Number.isInteger(start) || !Number.isInteger(end) || start < 1 || start > end || end > points.value.length) {
+    bulkStatus.value = { error: true, text: `请输入 1 至 ${points.value.length} 的整数，且起始点位不得大于结束点位。` }
+    return
+  }
+  for (const point of points.value.slice(start - 1, end)) point.config = { ...nextPointConfig }
+  const range = start === end ? pointLabel(start - 1) : `${pointLabel(start - 1)} 至 ${pointLabel(end - 1)}`
+  bulkStatus.value = { error: false, text: `已应用当前配置到 ${range}。` }
+}
+
+function selectAllPoints(checked) {
+  selectedPointIds.value = new Set(checked ? points.value.map(point => point.id) : [])
+}
+
+function removePoints(ids) {
+  if (!ids.size) return
+  points.value = points.value.filter(point => !ids.has(point.id))
+  if (ids.has(pointId.value)) pointId.value = null
+  adjustmentError.value = ''
+  for (const id of ids) selectedPointIds.value.delete(id)
+  bulkStatus.value = null
+  saveError.value = ''
 }
 
 function removePoint(id) {
-  points.value = points.value.filter(point => point.id !== id)
-  if (pointId.value === id) resetCoordinateEditor()
-  saveError.value = ''
+  removePoints(new Set([id]))
 }
 
 function saveRoute() {
@@ -139,15 +207,17 @@ function saveRoute() {
     saveError.value = '请填写路线名称并选择巡检地图。'
     return
   }
-  if (!points.value.length || positionedPoints.value.length !== points.value.length || points.value.some(point => !point.name.trim())) {
-    saveError.value = '请至少添加一个点位，并为每个点位填写名称和地图范围内的坐标。'
+  if (!points.value.length || positionedPoints.value.length !== points.value.length) {
+    saveError.value = '请至少添加一个点位，并为每个点位填写地图范围内的坐标。'
     return
   }
   emit('save', {
     name,
     mapId: selectedMap.value.id,
     scene: selectedMap.value.label,
-    points: points.value.map(point => ({ ...point, name: point.name.trim(), config: { ...point.config } })),
+    points: pointRows.value.map(({ point, label }) => ({
+      ...point, name: savedPointName(point.name, label), config: { ...point.config },
+    })),
   })
 }
 </script>
@@ -169,7 +239,7 @@ function saveRoute() {
         </label>
         <label class="route-field">
           <span>巡检地图</span>
-          <select :value="mapId" required @change="selectMap($event.target.value)">
+          <select :value="mapId" required aria-label="巡检地图" @change="selectMap($event.target.value)">
             <option value="">选择巡检地图</option>
             <option v-if="mapId && !selectedMap" :value="mapId" disabled>{{ task?.scene || mapId }}（暂不可用）</option>
             <option v-for="map in maps" :key="map.id" :value="map.id">{{ map.label }}</option>
@@ -181,75 +251,137 @@ function saveRoute() {
       </div>
 
       <RouteMapPicker :map="selectedMap" :waypoints="positionedPoints"
-        :appearance="appearance" :cloud-style="cloudStyle" @point-pick="pickPoint" />
+        :appearance="appearance" :cloud-style="cloudStyle" :adjusting="adjusting" :adjustment-hint="adjustmentHint"
+        @point-pick="pickPoint" @point-right-pick="rightPickPoint" />
 
       <div v-if="selectedMap" class="route-point-workspace">
         <section class="panel route-point-config" aria-labelledby="route-point-config-title">
           <h3 id="route-point-config-title">点位配置</h3>
           <p class="route-config-context">
-            {{ editingPoint ? editingPoint.name || '当前点位' : '下一个新增点位' }}
-            <span v-if="!editingPoint" class="route-config-hint">点击 2D 栅格图或输入坐标来添加点位。巡检顺序按添加排列。</span>
+            用于新增点位和批量应用。
+            <span class="route-config-hint">{{ adjusting ? '在 2D 栅格图中右键调整点位。' : '点击 2D 栅格图或输入坐标添加点位。' }}</span>
           </p>
           <label v-for="field in pointOptions" :key="field.key" class="route-field">
             <span>{{ field.label }}</span>
-            <select v-model="activePointConfig[field.key]">
+            <select v-model="nextPointConfig[field.key]" :aria-label="field.label">
               <option v-for="[value, label] in field.options" :key="value" :value="value">{{ label }}</option>
             </select>
           </label>
+          <button type="button" class="button route-obstacle-toggle" aria-label="避障"
+            :aria-pressed="nextPointConfig.obstacleAvoidance" @click="nextPointConfig.obstacleAvoidance = !nextPointConfig.obstacleAvoidance">
+            <Shield :size="15" aria-hidden="true" /><span>避障</span><strong>{{ nextPointConfig.obstacleAvoidance ? '开启' : '关闭' }}</strong>
+          </button>
           <div class="route-coordinate-fields">
             <label class="route-field">
-              <span>X 坐标（米）</span>
-              <input ref="xInput" v-model="coordinates.x" type="number" step="any" placeholder="X" @keydown.enter.prevent="enterCoordinates">
+              <span>X（米）</span>
+              <input v-model.number="coordinates.x" type="number" step="any" placeholder="X" aria-label="X 坐标（米）"
+                @input="pointError = ''" @keydown.enter.prevent="enterCoordinates">
             </label>
             <label class="route-field">
-              <span>Y 坐标（米）</span>
-              <input v-model="coordinates.y" type="number" step="any" placeholder="Y" @keydown.enter.prevent="enterCoordinates">
+              <span>Y（米）</span>
+              <input v-model.number="coordinates.y" type="number" step="any" placeholder="Y" aria-label="Y 坐标（米）"
+                @input="pointError = ''" @keydown.enter.prevent="enterCoordinates">
             </label>
             <div class="route-coordinate-actions">
               <button type="button" class="button route-primary" @click="enterCoordinates">
-                <Plus v-if="!editingPoint" :size="14" aria-hidden="true" />{{ editingPoint ? '更新点位' : '添加点位' }}
+                <Plus :size="14" aria-hidden="true" />添加点位
               </button>
-              <button v-if="editingPoint" type="button" class="button route-coordinate-cancel" aria-label="结束编辑" title="结束编辑" @click="resetCoordinateEditor">
-                <X :size="14" aria-hidden="true" />
+              <button type="button" class="button route-coordinate-adjust" :aria-pressed="adjusting"
+                :disabled="!positionedPoints.length" @click="toggleAdjustment">
+                <Crosshair :size="14" aria-hidden="true" />{{ adjusting ? '取消调整' : '调整坐标' }}
               </button>
             </div>
           </div>
           <p v-if="pointError" class="route-error" role="alert">{{ pointError }}</p>
-          <button type="button" class="button route-obstacle-toggle" aria-label="避障"
-            :aria-pressed="activePointConfig.obstacleAvoidance" @click="activePointConfig.obstacleAvoidance = !activePointConfig.obstacleAvoidance">
-            <Shield :size="15" aria-hidden="true" /><span>避障</span><strong>{{ activePointConfig.obstacleAvoidance ? '开启' : '关闭' }}</strong>
-          </button>
+          <section class="route-bulk" aria-labelledby="route-bulk-title">
+            <h4 id="route-bulk-title">批量配置</h4>
+            <div class="route-bulk-range">
+              <label class="route-field">
+                <span>起始点位</span>
+                <input v-model.number="bulkRange.start" type="number" min="1" :max="points.length || undefined" step="1"
+                  placeholder="1" @input="bulkStatus = null" @keydown.enter.prevent="applyBulkConfig">
+              </label>
+              <label class="route-field">
+                <span>结束点位</span>
+                <input v-model.number="bulkRange.end" type="number" min="1" :max="points.length || undefined" step="1"
+                  :placeholder="String(points.length || 1)" @input="bulkStatus = null" @keydown.enter.prevent="applyBulkConfig">
+              </label>
+            </div>
+            <div class="route-bulk-actions">
+              <button type="button" class="button" :disabled="!points.length" @click="applyBulkConfig">批量应用</button>
+              <p v-if="bulkStatus" class="route-bulk-status" :class="{ 'is-error': bulkStatus.error }"
+                :role="bulkStatus.error ? 'alert' : 'status'">{{ bulkStatus.text }}</p>
+            </div>
+          </section>
         </section>
         <section class="panel route-editor-points" aria-labelledby="route-points-title">
           <div class="route-points-header">
             <h3 id="route-points-title">巡检点位</h3>
             <div class="route-points-header-actions">
               <span>{{ positionedPoints.length }} / {{ points.length }} 个已设坐标</span>
+              <button type="button" class="button route-bulk-remove" :disabled="!selectedPointIds.size"
+                aria-label="删除所选" aria-describedby="route-selected-count" @click="removePoints(selectedPointIds)">
+                <Trash2 :size="14" aria-hidden="true" />删除所选 <span id="route-selected-count">({{ selectedPointIds.size }})</span>
+              </button>
               <button type="submit" class="button route-primary"><Save :size="15" aria-hidden="true" />保存巡检路线</button>
             </div>
           </div>
           <p v-if="saveError" class="route-error" role="alert">{{ saveError }}</p>
 
           <div v-if="points.length" ref="pointsScroll" class="route-points-scroll" tabindex="0" aria-label="巡检点位列表" role="region">
-            <ol class="route-point-list" aria-label="巡检顺序">
-              <li v-for="(point, index) in points" :key="point.id" data-waypoint :class="{ 'is-selected': point.id === pointId }">
-                <span class="route-point-index" :aria-label="`第 ${index + 1} 个点位`">{{ index + 1 }}</span>
-                <div class="route-point-details">
-                  <input v-model="point.name" class="route-point-name" type="text" maxlength="80" :aria-label="`点位 ${index + 1} 名称`">
-                  <span class="route-point-settings">{{ describePointConfig(point.config) }}</span>
-                  <span v-if="!point.config.obstacleAvoidance" class="route-obstacle-off">避障已关闭</span>
-                </div>
-                <output v-if="containsPoint(selectedMap, point)" class="route-point-location">
-                  X {{ coordinateFormat.format(point.x) }} · Y {{ coordinateFormat.format(point.y) }} m
-                </output>
-                <span v-else class="route-point-location">待设坐标</span>
-                <div class="route-point-actions">
-                  <button type="button" class="button" :aria-pressed="point.id === pointId" @click="editCoordinates(point)">配置</button>
-                  <button type="button" class="button" @click="editCoordinates(point, true)">{{ containsPoint(selectedMap, point) ? '修改坐标' : '设定坐标' }}</button>
-                  <button type="button" class="button route-point-remove" :aria-label="`删除点位 ${index + 1}`" title="删除点位" @click="removePoint(point.id)"><Trash2 :size="15" aria-hidden="true" /></button>
-                </div>
-              </li>
-            </ol>
+            <div class="route-point-grid">
+              <div class="route-point-columns">
+                <span class="route-point-select-column">
+                  <input class="route-point-checkbox" type="checkbox" aria-label="选择全部点位" title="选择全部点位"
+                    :checked="allPointsSelected" :indeterminate.prop="somePointsSelected" @change="selectAllPoints($event.target.checked)">
+                </span>
+                <span aria-hidden="true">点位</span>
+                <span v-for="field in pointOptions" :key="field.key" aria-hidden="true">{{ field.label }}</span>
+                <span aria-hidden="true">避障</span>
+                <span aria-hidden="true">X（米）</span>
+                <span aria-hidden="true">Y（米）</span>
+                <span aria-hidden="true">操作</span>
+              </div>
+              <ol class="route-point-list" aria-label="巡检顺序">
+                <li v-for="{ point, label, positioned } in pointRows" :key="point.id" data-waypoint :aria-label="label"
+                  :class="{ 'is-selected': point.id === pointId, 'is-invalid': !positioned }">
+                  <span class="route-point-select-column">
+                    <input v-model="selectedPointIds" class="route-point-checkbox" type="checkbox" :value="point.id"
+                      :aria-label="`选择 ${label}`">
+                  </span>
+                  <span class="route-point-index">{{ label }}</span>
+                  <div class="route-point-settings">
+                    <label v-for="field in pointOptions" :key="field.key" class="route-field">
+                      <select v-model="point.config[field.key]" :aria-label="`${label} ${field.label}`">
+                        <option v-for="[value, text] in field.options" :key="value" :value="value">{{ text }}</option>
+                      </select>
+                    </label>
+                  </div>
+                  <button type="button" class="button route-point-obstacle" :aria-label="`${label} 避障`"
+                    :title="point.config.obstacleAvoidance ? '避障开启' : '避障关闭'" :aria-pressed="point.config.obstacleAvoidance"
+                    @click="point.config.obstacleAvoidance = !point.config.obstacleAvoidance">
+                    <Shield :size="14" aria-hidden="true" /><span>{{ point.config.obstacleAvoidance ? '避障开' : '避障关' }}</span>
+                  </button>
+                  <div class="route-point-location">
+                    <label class="route-field">
+                      <input v-model.number="point.x" type="number" step="any" title="X 坐标（米）"
+                        :aria-label="`${label} X 坐标`" :aria-invalid="!positioned"
+                        @input="saveError = ''" @keydown.enter.prevent>
+                    </label>
+                    <label class="route-field">
+                      <input v-model.number="point.y" type="number" step="any" title="Y 坐标（米）"
+                        :aria-label="`${label} Y 坐标`" :aria-invalid="!positioned"
+                        @input="saveError = ''" @keydown.enter.prevent>
+                    </label>
+                  </div>
+                  <div class="route-point-actions">
+                    <button type="button" class="button route-point-remove" :aria-label="`删除 ${label}`" title="删除点位" @click="removePoint(point.id)">
+                      <Trash2 :size="15" aria-hidden="true" />
+                    </button>
+                  </div>
+                </li>
+              </ol>
+            </div>
           </div>
         </section>
       </div>

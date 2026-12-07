@@ -9,9 +9,12 @@
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 5178 --strictPort",
     "build": "vite build",
-    "preview": "vite preview --host 127.0.0.1 --port 5178 --strictPort"
+    "preview": "vite preview --host 127.0.0.1 --port 5178 --strictPort",
+    "start": "node server/index.js",
+    "test": "node --test server/*.test.js"
   },
   "dependencies": {
+    "express": "5.2.1",
     "lucide-vue-next": "0.468.0",
     "three": "0.187.0",
     "vue": "3.5.29"

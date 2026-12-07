@@ -5,15 +5,18 @@ import { createPointCloudRenderer } from './pointCloudRenderer.js'
 const props = defineProps({
   map: Object,
   pose: Object,
+  draftPose: Object,
   route: Array,
+  people: Array,
   layers: Object,
   picking: Boolean,
+  emphasizeRoute: Boolean,
   appearance: { type: String, default: 'dark' },
   cloudStyle: { type: String, default: 'current' },
   points: { type: Float32Array, default: undefined },
   raster: { type: Uint8Array, default: undefined },
 })
-const emit = defineEmits(['pose-picked', 'cursor', 'count', 'following'])
+const emit = defineEmits(['pose-picked', 'cursor', 'count', 'following', 'top-view'])
 const stage = ref(null)
 const unavailable = ref(false)
 const validMap = computed(() => {
@@ -31,13 +34,17 @@ function applyRoute() {
   viewer?.setRoute(props.route ?? props.map?.route ?? emptyRoute)
 }
 
+function validPose(pose) {
+  if (!pose || !Number.isFinite(pose.x) || !Number.isFinite(pose.y)) return null
+  return { x: pose.x, y: pose.y, yaw: Number.isFinite(pose.yaw) ? pose.yaw : 0 }
+}
+
 function applyPose() {
-  const pose = props.pose
-  if (!pose || !Number.isFinite(pose.x) || !Number.isFinite(pose.y)) {
-    viewer?.setPose(null)
-    return
-  }
-  viewer?.setPose({ x: pose.x, y: pose.y, yaw: Number.isFinite(pose.yaw) ? pose.yaw : 0 })
+  viewer?.setPose(validPose(props.pose))
+}
+
+function applyDraftPose() {
+  viewer?.setDraftPose(props.draftPose === undefined ? undefined : validPose(props.draftPose))
 }
 
 onMounted(() => {
@@ -47,19 +54,23 @@ onMounted(() => {
       cursor: value => emit('cursor', value),
       count: value => emit('count', value),
       following: value => emit('following', value),
-    })
+      topView: value => emit('top-view', value),
+    }, { emphasizeRoute: props.emphasizeRoute })
   } catch {
     unavailable.value = true
     emit('count', 0)
     return
   }
+  emit('top-view', false)
   viewer.setAppearance(props.appearance)
   viewer.setCloudStyle(props.cloudStyle)
   viewer.setLayers(props.layers)
   applyMap()
   applyRoute()
   applyPose()
+  viewer.setPeople(props.people)
   viewer.setPicking(props.picking)
+  applyDraftPose()
 })
 onBeforeUnmount(() => viewer?.dispose())
 
@@ -68,7 +79,9 @@ watch(() => [
   props.map?.originYaw, props.map?.seed, props.map?.widthCells, props.map?.heightCells, props.points, props.raster,
 ], applyMap)
 watch(() => [props.route, props.map?.route], applyRoute, { deep: true })
+watch(() => props.people, value => viewer?.setPeople(value))
 watch(() => [props.pose?.x, props.pose?.y, props.pose?.yaw], applyPose)
+watch(() => [props.draftPose, props.draftPose?.x, props.draftPose?.y, props.draftPose?.yaw], applyDraftPose)
 watch(() => props.layers, value => viewer?.setLayers(value), { deep: true })
 watch(() => props.picking, value => viewer?.setPicking(value))
 watch(() => props.appearance, value => viewer?.setAppearance(value))
