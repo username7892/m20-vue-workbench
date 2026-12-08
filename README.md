@@ -68,3 +68,40 @@ M20_RUN_GID=1003
 UID 和 GID 使用 GOS 上运行服务的账号。数据根目录需要包含 `route-maps/`、`local-maps/` 和 `pose-demo/`。首次迁移时，把本机 `.m20-route-maps/`、`local-maps/` 和 `public/pose-demo/` 的内容分别复制到这三个目录。`route-maps/` 对运行账号开放写入，用于保存路线和 106 地图的绑定。这些数据目录独立于每次发布。
 
 在发布目录运行 `docker compose --env-file /path/to/gos.env up -d --build`。打开 [GOS 巡检工作台](http://172.20.21.2:5178/inspection)。实机建图还使用 GOS 网关的命名建图命令和 106 上既有的命名建图授权。
+
+### GOS 更换 IP 后更新工作台
+
+在 GOS 的终端查看新的 IPv4 地址。可以使用 GOS 的本地终端，也可以通过新地址 SSH 登录。
+
+```bash
+ip -4 -br addr
+```
+
+选择操作电脑能访问的网卡地址。把下面的示例地址 `192.168.1.50` 换成实际的新 IP。工作台会使用该地址所在的网段检查客户端访问。
+
+```bash
+GOS_NEW_IP=192.168.1.50
+WORKBENCH_DIR="$HOME/dh_code/m20-workbench-deploy"
+
+sed -i "s/^M20_LISTEN_HOST=.*/M20_LISTEN_HOST=$GOS_NEW_IP/" "$WORKBENCH_DIR/gos.env"
+
+cd "$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' m20-workbench-workbench-1)"
+docker compose -p m20-workbench --env-file "$WORKBENCH_DIR/gos.env" up -d --no-build
+```
+
+在操作电脑打开 `http://新IP:5178/inspection`。如果配置了其他端口，使用 `gos.env` 中 `M20_WORKBENCH_PORT` 的值。
+
+相机和检测视频的浏览器访问地址也需要改成 GOS 的新 IP。在同一个 GOS 终端执行。重启巡检后端前，先结束正在运行的巡检。
+
+```bash
+VIDEO_ENV="$HOME/dh_code/m20-inspection-demo/deploy/gos/m20-inspection.env"
+
+sed -i \
+  -e "s/^M20_VIDEO_HOST=.*/M20_VIDEO_HOST=$GOS_NEW_IP/" \
+  -e "s/^M20_DETECTION_WEBRTC_HOST=.*/M20_DETECTION_WEBRTC_HOST=$GOS_NEW_IP/" \
+  "$VIDEO_ENV"
+
+sudo systemctl restart m20-inspection
+```
+
+只更换操作电脑的 Wi-Fi 时，确认它能访问 GOS 当前的地址即可。工作台的数据目录独立于监听地址和容器发布目录。
