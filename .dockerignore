@@ -1,0 +1,11 @@
+*
+!Dockerfile
+!package.json
+!localMapsPlugin.js
+!dist/
+!dist/**
+dist/pose-demo/
+!node_modules/
+!node_modules/**
+!server/
+!server/**

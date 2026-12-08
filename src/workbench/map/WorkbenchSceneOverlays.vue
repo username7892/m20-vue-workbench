@@ -11,14 +11,14 @@ const props = defineProps({
   appearance: { type: String, default: 'dark' },
   speed: { type: Number, default: 0 },
   cameraConnected: Boolean,
+  cameraSources: Array,
+  showMinimap: { type: Boolean, default: true },
 })
 
 const overlay = ref(null)
 const minimapOpen = defineModel('minimapOpen', { type: Boolean, required: true })
-const cameraOpen = defineModel('cameraOpen', { type: Boolean, required: true })
-const cameraEnlarged = defineModel('cameraEnlarged', { type: Boolean, required: true })
-const minimap = ref(null)
-const following = ref(false)
+const cameraOpen = defineModel('cameraOpen', { type: Boolean, default: false })
+const cameraEnlarged = defineModel('cameraEnlarged', { type: Boolean, default: false })
 const followRequested = ref(true)
 const stageSize = shallowRef({ width: 0, height: 0, bottomInset: 0 })
 const canFollow = computed(() => props.map && Number.isFinite(props.pose?.x) && Number.isFinite(props.pose?.y))
@@ -26,19 +26,13 @@ const minimapLayers = { grid: true, plan: true, route: true, robot: true, cloud:
 const opacity = 0.8
 let observer
 
-function updateFollowing(value) {
-  following.value = value
-  if (!value && minimapOpen.value && canFollow.value) followRequested.value = false
+function updateFollowing(value, manual) {
+  if (manual) followRequested.value = value
 }
 
 watch(minimapOpen, open => {
   if (open) followRequested.value = true
 })
-
-watch([minimap, minimapOpen, canFollow, followRequested], ([mapView, open, available, requested]) => {
-  if (!open || !mapView || (requested && !available)) return
-  if (following.value !== requested) mapView.follow()
-}, { flush: 'post' })
 
 onMounted(() => {
   const stage = overlay.value.parentElement
@@ -80,20 +74,21 @@ onBeforeUnmount(() => observer?.disconnect())
       v-model:camera-enlarged="cameraEnlarged"
       v-bind="stageSize"
       :camera-connected="cameraConnected"
+      :camera-sources="cameraSources"
       :speed="speed"
       :overlay-opacity="opacity"
       fixed-stack
     >
-      <template #minimap>
+      <template v-if="showMinimap" #minimap>
         <div class="workbench-minimap">
           <OccupancyStage
-            ref="minimap"
             :map="map"
             :pose="pose"
             :route="route"
             :raster="raster"
             :layers="minimapLayers"
             :appearance="appearance"
+            :follow-mode="minimapOpen && followRequested"
             :style="{ opacity }"
             smooth-follow
             @following="updateFollowing"

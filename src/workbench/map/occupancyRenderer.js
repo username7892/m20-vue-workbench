@@ -57,7 +57,7 @@ function projectionTexture(projection, clean, palette) {
   return texture
 }
 
-export function createOccupancyRenderer(canvas, callbacks, { smoothFollow = false, sceneStyle = false } = {}) {
+export function createOccupancyRenderer(canvas, callbacks, { smoothFollow = false, sceneStyle = false, requirePoseDrag = false } = {}) {
   const context = canvas.getContext('2d')
   if (!context) throw new Error('Canvas 2D unavailable')
   const controller = new AbortController()
@@ -177,9 +177,10 @@ export function createOccupancyRenderer(canvas, callbacks, { smoothFollow = fals
   }
 
   function routeScreenPoints() {
-    return route.filter(point => Number.isFinite(point?.x) && Number.isFinite(point?.y)).map((point, index) => {
+    return route.flatMap((point, index) => {
+      if (!Number.isFinite(point?.x) || !Number.isFinite(point?.y)) return []
       const local = worldToMap(map, point.x, point.y)
-      return { ...screenFromLocal(local.x, local.y), routeIndex: point.routeIndex ?? index + 1, selected: point.selected }
+      return [{ ...screenFromLocal(local.x, local.y), index, routeIndex: point.routeIndex ?? index + 1, selected: point.selected, visited: point.visited }]
     })
   }
 
@@ -199,29 +200,43 @@ export function createOccupancyRenderer(canvas, callbacks, { smoothFollow = fals
     if (!(layers.route || layers.target) || !route.length) return
     const points = routeScreenPoints()
     if (!points.length) return
+    const progress = points.some(point => typeof point.visited === 'boolean')
     context.save()
     if (layers.route) {
-      context.strokeStyle = palette.route
-      context.lineWidth = 2
-      context.setLineDash([8, 5])
       context.lineJoin = 'round'
-      polyline(points)
+      if (progress) {
+        for (const visited of [true, false]) {
+          context.strokeStyle = visited ? palette.routeVisited : palette.route
+          context.lineWidth = visited ? 3.8 : 2.2
+          context.setLineDash(visited ? [] : [8, 5])
+          for (let index = 1; index < points.length; index++) {
+            const end = points[index], start = points[index - 1]
+            if (end.visited === visited && end.index === start.index + 1) polyline([start, end])
+          }
+        }
+      } else {
+        context.strokeStyle = palette.route
+        context.lineWidth = 2
+        context.setLineDash([8, 5])
+        polyline(points)
+      }
       context.setLineDash([])
       context.font = '10px ui-monospace, monospace'
       context.textAlign = 'center'
       context.textBaseline = 'middle'
-      for (const [index, point] of points.entries()) {
+      const drawnPoints = progress ? [...points].sort((a, b) => Number(b.visited) - Number(a.visited)) : points
+      for (const [index, point] of drawnPoints.entries()) {
         const adjusting = pointAdjusting && point.selected
-        const loop = index > 0 && index === points.length - 1 && point.x === points[0].x && point.y === points[0].y
+        const loop = !progress && index > 0 && index === points.length - 1 && point.x === points[0].x && point.y === points[0].y
         if (loop && !adjusting) continue
         context.beginPath()
-        context.arc(point.x, point.y, adjusting ? 10 : 7.5, 0, Math.PI * 2)
+        context.arc(point.x, point.y, adjusting ? 10 : point.visited ? 10 : 7.5, 0, Math.PI * 2)
         context.fillStyle = palette.nodeFill
         context.fill()
-        context.strokeStyle = adjusting ? palette.draft : palette.route
+        context.strokeStyle = adjusting ? palette.draft : point.visited ? palette.routeVisited : palette.route
         context.lineWidth = adjusting ? 3 : 2
         context.stroke()
-        context.fillStyle = adjusting ? palette.draft : palette.routeLight
+        context.fillStyle = adjusting ? palette.draft : point.visited ? palette.routeVisited : palette.routeLight
         context.fillText(point.routeIndex, point.x, point.y + .3)
       }
     }
@@ -255,22 +270,20 @@ export function createOccupancyRenderer(canvas, callbacks, { smoothFollow = fals
     context.save()
     context.translate(point.x, point.y)
     context.rotate((map.originYaw ?? 0) - (value.yaw ?? 0))
+    if (draft) context.scale(2.1, 2.1)
     const markerColor = draft ? palette.draft : palette.robot
-    context.fillStyle = palette.robotFill
-    context.strokeStyle = markerColor ?? palette.routeLight
-    context.lineWidth = 2
-    context.beginPath()
-    context.arc(0, 0, 11, 0, Math.PI * 2)
-    context.fill()
-    context.stroke()
     context.fillStyle = markerColor ?? palette.route
+    context.strokeStyle = palette.robotFill
+    context.lineWidth = 1
+    context.lineJoin = 'round'
     context.beginPath()
-    context.moveTo(16, 0)
-    context.lineTo(-6.5, -6.7)
-    context.lineTo(-3, 0)
-    context.lineTo(-6.5, 6.7)
+    context.moveTo(8, 0)
+    context.lineTo(-5, -4.5)
+    context.lineTo(-2.5, 0)
+    context.lineTo(-5, 4.5)
     context.closePath()
     context.fill()
+    context.stroke()
     context.restore()
   }
 
@@ -336,11 +349,21 @@ export function createOccupancyRenderer(canvas, callbacks, { smoothFollow = fals
     return dx !== 0 || dy !== 0
   }
 
-  function setFollowing(value) {
+  function setFollowing(value, manual = false) {
     if (following === value) return
     following = value
     followTime = null
-    callbacks.following(value)
+    callbacks.following(value, manual)
+  }
+
+  function setFollowMode(enabled, manual = false) {
+    const value = enabled && Boolean(map && pose) && !picking && !pointPicking && !pointAdjusting
+    if (value !== following) {
+      setFollowing(value, manual)
+      updateFollow()
+      schedule()
+    }
+    return following
   }
 
   function resize() {
@@ -356,8 +379,8 @@ export function createOccupancyRenderer(canvas, callbacks, { smoothFollow = fals
     schedule()
   }
 
-  function reset() {
-    setFollowing(false)
+  function reset(manual = false) {
+    setFollowing(false, manual)
     view.zoom = 1
     view.offsetX = 0
     view.offsetY = 0
@@ -461,7 +484,7 @@ export function createOccupancyRenderer(canvas, callbacks, { smoothFollow = fals
       gesture = { ...initial, kind: 'pose', pose: { ...selected.world, yaw: draftPose?.yaw ?? pose?.yaw ?? 0 } }
       schedule()
     } else {
-      setFollowing(false)
+      setFollowing(false, true)
       let kind = 'pan'
       if (pointAdjusting && event.button === 2 && !event.altKey) kind = 'point-adjust'
       else if (pointPicking && !pointAdjusting && event.button === 0 && !event.altKey) kind = 'point'
@@ -489,7 +512,9 @@ export function createOccupancyRenderer(canvas, callbacks, { smoothFollow = fals
         const pixel = applyPointer(event)
         if (pixel) updateCursor(pixel)
         const { kind, pose, start } = gesture
-        if (kind === 'pose') callbacks.picked(pose)
+        if (kind === 'pose' && (!requirePoseDrag || Math.hypot(event.clientX - gesture.startClientX, event.clientY - gesture.startClientY) > 4)) {
+          callbacks.picked(pose)
+        }
         if (kind === 'point') {
           const selected = worldFromScreen(start)
           if (selected.within) callbacks.pointPicked?.(selected.world)
@@ -523,7 +548,7 @@ export function createOccupancyRenderer(canvas, callbacks, { smoothFollow = fals
     }[event.key]
     if (directional) {
       event.preventDefault()
-      setFollowing(false)
+      setFollowing(false, true)
       view.offsetX += directional[0]
       view.offsetY += directional[1]
       schedule()
@@ -532,7 +557,7 @@ export function createOccupancyRenderer(canvas, callbacks, { smoothFollow = fals
       zoom(event.key === '-' ? .8 : 1.25)
     } else if (event.key === 'Home') {
       event.preventDefault()
-      reset()
+      reset(true)
     }
   }, pointerOptions)
 
@@ -613,14 +638,10 @@ export function createOccupancyRenderer(canvas, callbacks, { smoothFollow = fals
       if (value) setFollowing(false)
       schedule()
     },
-    follow() {
-      setFollowing(!following && Boolean(map && pose) && !picking && !pointPicking && !pointAdjusting)
-      updateFollow()
-      schedule()
-      return following
-    },
-    reset,
-    top: reset,
+    setFollowMode,
+    follow: () => setFollowMode(!following, true),
+    reset: () => reset(true),
+    top: () => reset(true),
     dispose() {
       setFollowing(false)
       reportCursor(null)

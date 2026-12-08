@@ -6,9 +6,9 @@ import { createDirectControl } from './directControl'
 import { createConfigurationControl } from './configuration'
 import type { RfidConnection } from './rfidFeedback'
 import type { MapSession,PatrolSchedule,DockPreview } from './types'
-import type { Health, Robot, Route, Task, MapMetadata, MapOption, Video, Rfid, Person, TaskMode, TaskAction, DetectionStreams, HelmetAlert } from './types'
+import type { Health, Robot, Route, RouteMapBinding, Task, MapMetadata, MapOption, Video, Rfid, Person, TaskMode, TaskAction, DetectionStreams, HelmetAlert } from './types'
 
-interface PendingLaunch { routeId: string; mode: TaskMode; key: string;autonomousPatrol?:boolean;dockCoordinateRevision?:number }
+interface PendingLaunch { routeId: string; mode: TaskMode; key: string;autonomousPatrol?:boolean;dockCoordinateRevision?:number;mapKey?:string;routeVersion?:number }
 export type SettingsKind = 'rfid' | 'detection' | 'scan'
 function object(value: unknown): value is Record<string, unknown> { return value !== null && typeof value === 'object' && !Array.isArray(value) }
 function cameraFlags(value: unknown) { return object(value) && ['front', 'rear', 'lowlight'].every(key => typeof value[key] === 'boolean') }
@@ -19,12 +19,14 @@ function validSettings(kind: SettingsKind, value: unknown) {
   return typeof value.id === 'string' && !!value.id && typeof value.deviceId === 'string' && typeof value.state === 'string' && typeof value.expiresAt === 'string'
 }
 const pendingStorageKey = 'm20-v2-pending-launch'
+const sendingLaunches = reactive(new Set<string>())
 function restorePending(): PendingLaunch | null {
   try { const value = JSON.parse(sessionStorage.getItem(pendingStorageKey) || 'null'); return value && typeof value.routeId === 'string' && typeof value.key === 'string' && ['PATROL', 'CHARGE'].includes(value.mode) ? value : null } catch { return null }
 }
-export function createConsoleStore() {
+export function createConsoleStore({ mapControlsOnly = false } = {}) {
   const state = reactive({
     health: createResource<Health>(), robot: createResource<Robot>(), routes: createResource<Route[]>(), task: createResource<Task>(),
+    routeMaps: createResource<RouteMapBinding[]>(),
     map: createResource<MapMetadata>(), maps: createResource<MapOption[]>(), video: createResource<Video>(), detections: createResource<DetectionStreams>(), rfid: createResource<Rfid>(), people: createResource<Person[]>(),
     mapSession:createResource<MapSession>(),schedule:createResource<PatrolSchedule>(),rfidConnection:createResource<RfidConnection>(),
     busy: false, operationError: '', operationMessage: '', refreshing: false, now: Date.now(), pendingLaunch: restorePending(),dockPreview:null as DockPreview|null,
@@ -53,9 +55,22 @@ export function createConsoleStore() {
   const direct = createDirectControl(state, () => disposed)
   const config=createConfigurationControl(state,()=>disposed,()=>direct.directOperation.uncertain)
   let readController: AbortController | undefined
+  let readBatch: Promise<void> | undefined
+  function syncPendingLaunch() {
+    if (state.busy) return
+    try {
+      const pending = sessionStorage.getItem(pendingStorageKey) ? restorePending() : null
+      if (pending?.key !== state.pendingLaunch?.key) state.pendingLaunch = pending
+    } catch { /* Keep the pending request if session storage becomes inaccessible. */ }
+  }
   // Serialize read batches. A mutation invalidates pending task reads before writing.
-  async function refresh() {
-    if (state.refreshing || disposed) return
+  function refresh() {
+    if (disposed) return Promise.resolve()
+    if (!readBatch) readBatch = readStatus().finally(() => { readBatch = undefined })
+    return readBatch
+  }
+  async function readStatus() {
+    syncPendingLaunch()
     state.refreshing = true
     state.now = Date.now()
     const controller = readController = new AbortController()
@@ -65,13 +80,19 @@ export function createConsoleStore() {
       catch (error) { if (!disposed) resource.fail(error, version) }
     }
     try {
-      await Promise.all([
-        load(state.health, '/api/system/health'), load(state.robot, '/api/robot/status'), load(state.routes, '/api/routes'),
+      const reads = [
+        load(state.health, '/api/system/health'), load(state.robot, '/api/robot/status'),
         ...(state.busy ? [] : [load(state.task, '/api/tasks/active')]),
-        load(state.map, '/api/map/metadata'), load(state.maps, '/api/map/available'), load(state.video, '/api/system/video'), load(state.detections, '/api/detections'),
-        load(state.rfid, '/api/rfid/status'), load(state.rfidConnection, '/api/rfid/scans/current'), load(state.people, '/api/rfid/people'),
+        load(state.maps, '/api/map/available'),
+        load(state.routes, '/api/routes'),load(state.routeMaps, '/api/workbench/route-maps'),
         load(state.mapSession,'/api/internal/session'),load(state.schedule,'/api/patrol/schedule'),
-      ])
+      ]
+      if (!mapControlsOnly) reads.push(
+        load(state.map, '/api/map/metadata'), load(state.video, '/api/system/video'),
+        load(state.detections, '/api/detections'), load(state.rfid, '/api/rfid/status'),
+        load(state.rfidConnection, '/api/rfid/scans/current'), load(state.people, '/api/rfid/people'),
+      )
+      await Promise.all(reads)
     } finally { state.refreshing = false; state.now = Date.now() }
   }
   const poller = createPoller(refresh, 3000)
@@ -145,7 +166,9 @@ export function createConsoleStore() {
     } finally { if (!disposed) { state.busy = false; void refresh() } }
   }
   async function sendLaunch(pending: PendingLaunch) {
-    return control(async () => {
+    if (sendingLaunches.has(pending.key)) return
+    sendingLaunches.add(pending.key)
+    const run = async () => {
       try {
         const result = await startTask(pending.routeId, pending.mode, true, pending.key,pending.autonomousPatrol??pending.mode==='PATROL',pending.dockCoordinateRevision)
         if (!result) throw new Error('启动请求未返回任务，结果未知')
@@ -158,20 +181,58 @@ export function createConsoleStore() {
         // Only a definite client rejection allows a new launch key.
         if (error instanceof HttpError && error.status >= 400 && error.status < 500 && error.status !== 408) {
           state.pendingLaunch = null; sessionStorage.removeItem(pendingStorageKey)
+          if (error.status === 409 && error.message.includes('回充接近点已变化或尚未预览')) {
+            throw new Error('回充接近点版本刚更新，请再次点击启动按钮，重新核对并确认')
+          }
         }
         throw error
       }
-    })
+    }
+    try { await control(run) }
+    finally { sendingLaunches.delete(pending.key) }
+  }
+  function canCheckLaunch(key: string) {
+    return !disposed && !state.busy && state.pendingLaunch?.key === key && !sendingLaunches.has(key)
+  }
+  async function checkLaunch(key: string) {
+    syncPendingLaunch()
+    if (!canCheckLaunch(key)) throw new Error('上次启动仍在处理或记录已变化，请稍后核对')
+    const current = await request<Task>('/api/tasks/active')
+    syncPendingLaunch()
+    if (!canCheckLaunch(key)) throw new Error('启动记录已变化，请重新核对')
+    if (current && (!current.id || !current.status)) throw new Error('任务状态响应不完整，请重新核对')
+    state.task.invalidate()
+    state.task.accept(current)
+    return current
+  }
+  async function dismissLaunch(key: string, confirmed: boolean) {
+    if (!confirmed || await checkLaunch(key)) return false
+    if (!canCheckLaunch(key) || restorePending()?.key !== key) return false
+    sessionStorage.removeItem(pendingStorageKey)
+    state.pendingLaunch = null
+    state.operationError = ''
+    return true
   }
   return Object.assign(state, {
     ...direct,
     ...config,
+    async bindRouteMap(route: Route, mapKey: string) {
+      const binding = await request<RouteMapBinding>('/api/workbench/route-maps/'+encodeURIComponent(route.id), {
+        method:'PUT',body:JSON.stringify({mapKey,routeVersion:route.version}),
+      })
+      if(!binding||binding.routeId!==route.id||binding.mapKey!==mapKey||binding.routeVersion!==route.version)throw new Error('地图绑定响应无效，请重新读取')
+      state.routeMaps.invalidate()
+      state.routeMaps.accept([...(state.routeMaps.data??[]).filter(item=>item.routeId!==route.id),binding])
+    },
     async selectMap(id:string){
       const result=await config.writeConfiguration(()=>request('/api/map/selected/'+encodeURIComponent(id),{method:'PUT'}),false,'map-preview')
       if(result.ok)await refresh()
       return result
     },
     refresh,
+    canCheckLaunch,
+    checkLaunch,
+    dismissLaunch,
     writeSettings,
     confirmSettingsRead,
     canReleaseUncertainScan,
@@ -179,15 +240,31 @@ export function createConsoleStore() {
     start() { poller.start() },
     stop() { disposed = true; poller.stop(); readController?.abort(); stopAlerts();stopDockPreview() },
     acknowledgeHelmetAlert() { if (state.helmetAlert) state.helmetAlert.acknowledged = true },
-    async launch(routeId: string, mode: TaskMode, confirmed: boolean,autonomousPatrol=true) {
+    async launch(routeId: string, mode: TaskMode, confirmed: boolean,autonomousPatrol=true, options: {dockCoordinateRevision?: number; mapKey?: string; routeVersion?: number} = {}) {
+      syncPendingLaunch()
       if (state.busy || direct.directOperation.uncertain || config.configuration.uncertain || state.mapSession.data?.mapping || state.schedule.data?.enabled || state.schedule.data?.state==='STARTING' || state.settingsOperation.pending || state.settingsOperation.uncertain || state.pendingLaunch || disposed || !confirmed || !routeId) return
       const needsDock=mode==='CHARGE'||state.routes.data?.find(r=>r.id===routeId)?.points.some(p=>p.pointTask?.action==='CHARGE')
-      const pending = { routeId, mode, key: requestId(),autonomousPatrol,...(needsDock&&state.dockPreview?{dockCoordinateRevision:state.dockPreview.revision}:{}) }
+      const dockCoordinateRevision = needsDock ? options.dockCoordinateRevision ?? state.dockPreview?.revision : undefined
+      const pending = { routeId, mode, key: requestId(),autonomousPatrol,dockCoordinateRevision,mapKey:options.mapKey,routeVersion:options.routeVersion }
       try { sessionStorage.setItem(pendingStorageKey, JSON.stringify(pending)) } catch { state.operationError = '无法保存幂等请求，已阻止启动；请启用浏览器会话存储后重试'; return }
       state.pendingLaunch = pending
       await sendLaunch(pending)
     },
-    retryLaunch() { if (state.pendingLaunch && !state.busy && !direct.directOperation.uncertain && !config.configuration.uncertain && !state.mapSession.data?.mapping && !state.schedule.data?.enabled && state.schedule.data?.state!=='STARTING' && !state.settingsOperation.pending && !state.settingsOperation.uncertain && !disposed) return sendLaunch(state.pendingLaunch) },
+    retryLaunch() {
+      syncPendingLaunch()
+      const pending = state.pendingLaunch
+      if (pending?.mapKey) {
+        const activeMaps = state.maps.data?.filter(map => map.active)
+        const route = state.routes.data?.find(item => item.id === pending.routeId)
+        const binding = state.routeMaps.data?.find(item => item.routeId === pending.routeId)
+        if (state.maps.stale || state.routes.stale || state.routeMaps.stale || activeMaps?.length !== 1
+          || activeMaps[0]?.id !== pending.mapKey || binding?.mapKey !== pending.mapKey || route?.version !== pending.routeVersion) {
+          state.operationError = '活动地图或路线已变化，请先核对上次巡检'
+          return
+        }
+      }
+      if (pending && !state.busy && !direct.directOperation.uncertain && !config.configuration.uncertain && !state.mapSession.data?.mapping && !state.schedule.data?.enabled && state.schedule.data?.state!=='STARTING' && !state.settingsOperation.pending && !state.settingsOperation.uncertain && !disposed) return sendLaunch(pending)
+    },
     act(id: string, action: TaskAction) { if(action==='resume'&&(direct.directOperation.uncertain||config.configuration.uncertain||state.mapSession.data?.mapping||state.schedule.data?.enabled||state.schedule.data?.state==='STARTING'||state.settingsOperation.pending||state.settingsOperation.uncertain))return;return control(() => taskAction(id, action, requestId())) },
   })
 }

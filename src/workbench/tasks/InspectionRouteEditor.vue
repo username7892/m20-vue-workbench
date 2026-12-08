@@ -1,7 +1,9 @@
 <script setup>
-import { computed, nextTick, reactive, ref, watch } from 'vue'
+import { computed, nextTick, reactive, ref, shallowRef, watch } from 'vue'
 import { ArrowLeft, Crosshair, Plus, Save, Shield, Trash2 } from 'lucide-vue-next'
 import { mapContainsPoint } from '../map/generateScene.js'
+import { readMapGrid, readMapPointCloud } from '../../m20-console/readMapAssets'
+import { requestId } from '../../m20-console/api'
 import RouteMapPicker from './RouteMapPicker.vue'
 
 const props = defineProps({
@@ -10,6 +12,12 @@ const props = defineProps({
   appearance: { type: String, default: 'dark' },
   cloudStyle: { type: String, default: 'current' },
   catalogStatus: String,
+  catalogError: String,
+  activeMapId: String,
+  real: Boolean,
+  saving: Boolean,
+  submissionError: String,
+  copy: Boolean,
 })
 const emit = defineEmits(['save', 'cancel'])
 
@@ -21,17 +29,23 @@ const pointOptions = [
   { key: 'speed', label: '速度档位', options: [['low', '低'], ['medium', '中'], ['high', '高']] },
   { key: 'posture', label: '行进姿态', options: [['forward', '前进'], ['reverse', '后退']] },
 ]
-const routeName = ref(task?.name ?? '')
-const mapId = ref(task?.mapId ?? '')
-const selectedMap = computed(() => props.maps.find(map => map.id === mapId.value))
+const routeName = ref(task ? task.name + (props.copy ? '（副本）' : '') : '')
+const mapId = ref(task ? task.mapId ?? '' : props.activeMapId ?? '')
+const mapOption = computed(() => props.maps.find(map => map.id === mapId.value))
+const robotRaster = shallowRef(null)
+const robotCloud = shallowRef(null)
+const rasterStatus = ref('loading')
+const cloudStatus = ref('loading')
+const selectedMap = computed(() => props.real ? robotRaster.value?.map : mapOption.value)
 const points = ref((task?.points ?? []).map(point => ({
-  id: point?.id || crypto.randomUUID(),
+  id: point?.id || requestId(),
+  sourceIndex: point?.sourceIndex,
   name: typeof point === 'string' ? point : point?.name ?? '',
   x: Number.isFinite(point?.x) ? point.x : null,
   y: Number.isFinite(point?.y) ? point.y : null,
   config: pointConfigFrom(point?.config),
 })))
-const legacyPoints = mapId.value ? [] : points.value.map(point => ({ ...point, x: null, y: null }))
+const legacyPoints = mapId.value ? [] : points.value.map(point => task?.gosRoute ? point : { ...point, x: null, y: null })
 const mapDrafts = new Map()
 const pointId = ref(null)
 const adjusting = ref(false)
@@ -63,6 +77,27 @@ const adjustmentHint = computed(() => adjustmentError.value || (repositioning.va
 watch(() => positionedPoints.value.length, count => {
   if (!count && adjusting.value) stopAdjustment()
 })
+watch(() => props.activeMapId, id => {
+  if (!task && !mapId.value && id) selectMap(id)
+})
+watch(() => props.real ? mapOption.value?.id : '', (id, _, onCleanup) => {
+  robotRaster.value = null
+  robotCloud.value = null
+  rasterStatus.value = cloudStatus.value = 'loading'
+  if (!id) return
+  const controller = new AbortController()
+  onCleanup(() => controller.abort())
+  readMapGrid(id, controller.signal).then(result => {
+    if (controller.signal.aborted) return
+    robotRaster.value = { ...result, map: { ...result.map, label: id } }
+    rasterStatus.value = 'ready'
+  }).catch(() => { if (!controller.signal.aborted) rasterStatus.value = 'error' })
+  readMapPointCloud(id, controller.signal).then(result => {
+    if (controller.signal.aborted) return
+    robotCloud.value = result.points
+    cloudStatus.value = 'ready'
+  }).catch(() => { if (!controller.signal.aborted) cloudStatus.value = 'error' })
+}, { immediate: true })
 
 function pointConfigFrom(saved) {
   const config = { obstacleAvoidance: saved?.obstacleAvoidance !== false }
@@ -107,7 +142,7 @@ function addPoint(point) {
     pointError.value = '点位超出当前地图范围，请重新设定。'
     return
   }
-  points.value.push({ id: crypto.randomUUID(), name: '', ...point, config: { ...nextPointConfig } })
+  points.value.push({ id: requestId(), name: '', ...point, config: { ...nextPointConfig } })
   stopAdjustment()
   saveError.value = ''
   bulkStatus.value = null
@@ -202,6 +237,7 @@ function removePoint(id) {
 }
 
 function saveRoute() {
+  if (props.saving) return
   const name = routeName.value.trim()
   if (!name || !selectedMap.value) {
     saveError.value = '请填写路线名称并选择巡检地图。'
@@ -213,6 +249,7 @@ function saveRoute() {
   }
   emit('save', {
     name,
+    baseRouteVersion: task?.gosRoute?.version,
     mapId: selectedMap.value.id,
     scene: selectedMap.value.label,
     points: pointRows.value.map(({ point, label }) => ({
@@ -225,8 +262,8 @@ function saveRoute() {
 <template>
   <section class="route-editor" aria-labelledby="route-editor-title">
     <header class="route-editor-header">
-      <h2 id="route-editor-title">{{ task ? '编辑巡检路线' : '新建巡检路线' }}</h2>
-      <button type="button" class="button route-return" @click="emit('cancel')">
+      <h2 id="route-editor-title">{{ task && !copy ? '编辑巡检路线' : '新建巡检路线' }}</h2>
+      <button type="button" class="button route-return" :disabled="saving" @click="emit('cancel')">
         <ArrowLeft :size="15" aria-hidden="true" />返回任务列表
       </button>
     </header>
@@ -239,18 +276,19 @@ function saveRoute() {
         </label>
         <label class="route-field">
           <span>巡检地图</span>
-          <select :value="mapId" required aria-label="巡检地图" @change="selectMap($event.target.value)">
+          <select :value="mapId" :disabled="saving" required aria-label="巡检地图" @change="selectMap($event.target.value)">
             <option value="">选择巡检地图</option>
-            <option v-if="mapId && !selectedMap" :value="mapId" disabled>{{ task?.scene || mapId }}（暂不可用）</option>
+            <option v-if="mapId && !mapOption" :value="mapId" disabled>{{ task?.scene || mapId }}（暂不可用）</option>
             <option v-for="map in maps" :key="map.id" :value="map.id">{{ map.label }}</option>
           </select>
         </label>
         <p v-if="catalogStatus === 'loading' || catalogStatus === 'error'" class="route-catalog-note" role="status">
-          {{ catalogStatus === 'loading' ? '正在读取本地地图目录…' : '本地地图目录读取失败。' }}
+          {{ catalogError || (catalogStatus === 'loading' ? '正在读取地图目录…' : '地图目录读取失败。') }}
         </p>
       </div>
 
-      <RouteMapPicker :map="selectedMap" :waypoints="positionedPoints"
+      <RouteMapPicker :map="selectedMap ?? mapOption" :waypoints="positionedPoints" :real="real"
+        :robot-raster="robotRaster?.raster" :robot-cloud="robotCloud" :robot-raster-status="rasterStatus" :robot-cloud-status="cloudStatus"
         :appearance="appearance" :cloud-style="cloudStyle" :adjusting="adjusting" :adjustment-hint="adjustmentHint"
         @point-pick="pickPoint" @point-right-pick="rightPickPoint" />
 
@@ -323,10 +361,10 @@ function saveRoute() {
                 aria-label="删除所选" aria-describedby="route-selected-count" @click="removePoints(selectedPointIds)">
                 <Trash2 :size="14" aria-hidden="true" />删除所选 <span id="route-selected-count">({{ selectedPointIds.size }})</span>
               </button>
-              <button type="submit" class="button route-primary"><Save :size="15" aria-hidden="true" />保存巡检路线</button>
+              <button type="submit" class="button route-primary" :disabled="saving"><Save :size="15" aria-hidden="true" />{{ saving ? '正在保存…' : '保存巡检路线' }}</button>
             </div>
           </div>
-          <p v-if="saveError" class="route-error" role="alert">{{ saveError }}</p>
+          <p v-if="saveError || submissionError" class="route-error" role="alert">{{ saveError || submissionError }}</p>
 
           <div v-if="points.length" ref="pointsScroll" class="route-points-scroll" tabindex="0" aria-label="巡检点位列表" role="region">
             <div class="route-point-grid">

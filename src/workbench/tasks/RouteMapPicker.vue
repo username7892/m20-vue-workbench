@@ -1,5 +1,5 @@
 <script setup>
-import { computed, defineAsyncComponent, ref, toRef, watch } from 'vue'
+import { computed, defineAsyncComponent, ref, watch } from 'vue'
 import { Box, Map, RotateCcw } from 'lucide-vue-next'
 import OccupancyStage from '../map/OccupancyStage.vue'
 import { useLocalMapAssets } from '../map/useLocalMapAssets.js'
@@ -11,18 +11,28 @@ const props = defineProps({
   cloudStyle: { type: String, default: 'current' },
   adjusting: Boolean,
   adjustmentHint: { type: String, default: '' },
+  real: Boolean,
+  robotRaster: Uint8Array,
+  robotCloud: Float32Array,
+  robotRasterStatus: String,
+  robotCloudStatus: String,
 })
 const emit = defineEmits(['point-pick', 'point-right-pick'])
 const PointCloudStage = defineAsyncComponent(() => import('../map/PointCloudStage.vue'))
 const rasterStage = ref(null)
 const cloudStage = ref(null)
 const cursor = ref(null)
-const { raster, points, rasterStatus, cloudStatus } = useLocalMapAssets(toRef(props, 'map'), ref('scene'), { loadCatalog: false })
-const rasterReady = computed(() => props.map && (!props.map.archived || raster.value?.length > 0))
-const cloudReady = computed(() => props.map && (!props.map.archived || points.value?.length > 0))
-const sceneReady = computed(() => rasterReady.value || cloudReady.value)
+const localMap = computed(() => props.real ? null : props.map)
+const local = useLocalMapAssets(localMap, ref('scene'), { loadCatalog: false })
+const raster = computed(() => props.real ? props.robotRaster : local.raster.value)
+const points = computed(() => props.real ? props.robotCloud : local.points.value)
+const rasterStatus = computed(() => props.real ? props.robotRasterStatus : local.rasterStatus.value)
+const cloudStatus = computed(() => props.real ? props.robotCloudStatus : local.cloudStatus.value)
+const rasterReady = computed(() => props.map && (props.real ? raster.value?.length > 0 : !props.map.archived || raster.value?.length > 0))
+const cloudReady = computed(() => props.map && (props.real ? points.value?.length > 0 : !props.map.archived || points.value?.length > 0))
+const sceneReady = computed(() => props.real ? rasterReady.value : rasterReady.value || cloudReady.value)
 const sceneMessages = computed(() => {
-  if (!props.map?.archived) return []
+  if (!props.real && !props.map?.archived) return []
   const messages = []
   if (!rasterReady.value) messages.push(rasterStatus.value === 'error' ? '无法读取栅格文件' : '正在加载栅格…')
   if (!cloudReady.value) messages.push(cloudStatus.value === 'error' ? '无法读取点云文件' : cloudStatus.value === 'ready' ? '该地图暂无点云数据' : '正在加载点云…')

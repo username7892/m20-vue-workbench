@@ -37,6 +37,8 @@ const problem = ref(false);
 const feedback = ref('');
 const expanded = ref(false);
 const attempt = ref(0);
+const capturing = ref(false);
+let captureRequest;
 let frameRequest = 0;
 let pictureProbe = 0;
 let streamTimeout = 0;
@@ -48,7 +50,8 @@ const state = computed(() => {
   if (!ready.value) return '等待画面';
   return { demo: '模拟画面', iframe: '播放器已加载' }[source.value.type] || '直播中';
 });
-const availableSnapshot = computed(() => props.connected && ready.value && source.value.type !== 'iframe');
+const availableSnapshot = computed(() => props.connected && ready.value && !capturing.value
+  && (source.value.type !== 'iframe' || source.value.snapshotUrl));
 
 function cancelPlayback() {
   cancelAnimationFrame(frameRequest);
@@ -85,7 +88,8 @@ watch(choices, list => {
   if (!list.some(item => item.id === selected.value)) selected.value = list[0].id;
 }, { immediate: true });
 
-watch(() => [props.connected, source.value.id, source.value.type, url.value, attempt.value], async (_, __, onCleanup) => {
+// Refreshing the catalog can replace the source object without changing playback.
+watch([() => props.connected, () => source.value.id, () => source.value.type, url, attempt], async (_, __, onCleanup) => {
   let cancelled = false;
   onCleanup(() => { cancelled = true; cancelPlayback(); });
   feedback.value = '';
@@ -117,15 +121,46 @@ watch(() => [props.connected, source.value.id, source.value.type, url.value, att
     renderWorkshop(frame.value, 0, rear, !props.compact);
     onReady();
     frameRequest = requestAnimationFrame(draw);
-  } else {
+  } else if (!ready.value) {
     streamTimeout = setTimeout(onError, 12_000);
     if (type === 'mjpeg') pictureProbe = setInterval(() => { if (frame.value?.naturalWidth) onReady(); }, 250);
   }
 }, { immediate: true });
 
-function captureFrame() {
+function downloadSnapshot(url, name) {
+  const file = document.createElement('a');
+  const label = name.replace(/[\\/:*?"<>|]/g, '-');
+  const stamp = new Date().toISOString().replaceAll(':', '-');
+  file.download = `${label}-${stamp}.png`;
+  file.href = url;
+  file.click();
+  feedback.value = '抓拍已下载';
+}
+
+async function captureFrame() {
   const media = frame.value;
   if (!media || !availableSnapshot.value) return;
+  const { label, type, snapshotUrl } = source.value;
+  if (type === 'iframe') {
+    const controller = captureRequest = new AbortController();
+    capturing.value = true;
+    feedback.value = '正在抓拍…';
+    try {
+      const response = await fetch(snapshotUrl, { signal: controller.signal, cache: 'no-store' });
+      if (!response.ok || !response.headers.get('Content-Type')?.startsWith('image/png')) throw new Error('No frame');
+      const image = await response.blob();
+      if (controller.signal.aborted) return;
+      const url = URL.createObjectURL(image);
+      downloadSnapshot(url, label);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch {
+      if (!controller.signal.aborted) feedback.value = '抓拍失败，请确认相机正在播放后重试';
+    } finally {
+      capturing.value = false;
+      captureRequest = undefined;
+    }
+    return;
+  }
   const width = media.videoWidth || media.naturalWidth || media.width;
   const height = media.videoHeight || media.naturalHeight || media.height;
   if (!width || !height) return;
@@ -134,13 +169,7 @@ function captureFrame() {
   image.height = height;
   try {
     image.getContext('2d').drawImage(media, 0, 0);
-    const file = document.createElement('a');
-    const label = source.value.label.replace(/[\\/:*?"<>|]/g, '-');
-    const stamp = new Date().toISOString().replaceAll(':', '-');
-    file.download = `${label}-${stamp}.png`;
-    file.href = image.toDataURL('image/png');
-    file.click();
-    feedback.value = '抓拍已下载';
+    downloadSnapshot(image.toDataURL('image/png'), label);
   } catch { feedback.value = '当前视频源无法跨域抓拍'; }
 }
 
@@ -163,6 +192,7 @@ onMounted(() => {
 });
 onBeforeUnmount(() => {
   cancelPlayback();
+  captureRequest?.abort();
   if (props.compact) releaseMedia();
   document.removeEventListener('fullscreenchange', updateFullscreen);
   document.removeEventListener('keydown', onKey);

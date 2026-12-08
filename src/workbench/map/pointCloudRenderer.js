@@ -1,5 +1,5 @@
 import {
-  BufferAttribute, BufferGeometry, CanvasTexture, CircleGeometry, Color, DoubleSide, FogExp2, Group, InstancedMesh,
+  AmbientLight, BufferAttribute, BufferGeometry, CanvasTexture, Color, DirectionalLight, DoubleSide, DynamicDrawUsage, FogExp2, Group, InstancedMesh,
   Line, LineBasicMaterial, LineDashedMaterial, LineSegments, MathUtils, Matrix4, Mesh, MeshBasicMaterial,
   NearestFilter, OrthographicCamera, Plane, PlaneGeometry, Points, PointsMaterial, Raycaster, RingGeometry,
   Scene, Shape, ShapeGeometry, SRGBColorSpace, Vector2, Vector3, WebGLRenderer,
@@ -9,6 +9,7 @@ import { generateScene, mapToWorld, simulateScan, worldToMap } from './generateS
 import { mapAppearance, pointCloudColorStops } from './mapAppearance.js'
 import { archivedCells, archivedRasterCanvas } from './archivedRaster.js'
 import { simulatedRasterCanvas } from './rasterCanvas.js'
+import { createRobotDogModel } from './robotDogModel.js'
 import { createInspectionRouteLabels } from '../../pose-demo/components/inspectionRouteLabels.js'
 import { createPersonMarkers3D } from '../../pose-demo/components/personMarker3D.js'
 
@@ -214,12 +215,45 @@ function routeGroup(map, route, palette, emphasizeRoute) {
   const coordinates = (route ?? []).flatMap((point, index) => {
     if (!Number.isFinite(point?.x) || !Number.isFinite(point?.y)) return []
     const { x, y } = worldToMap(map, point.x, point.y)
-    return [{ x, y, number: point.routeIndex ?? index + 1 }]
+    return [{ x, y, index, number: point.routeIndex ?? index + 1, visited: point.visited }]
   })
   if (!coordinates.length) return result
   const elevation = emphasizeRoute ? .3 : .28
   const positions = coordinates.map(point => new Vector3(point.x, elevation, -point.y))
   const size = Math.max(.18, Math.max(map.width, map.height) / 255)
+  if (coordinates.some(point => typeof point.visited === 'boolean')) {
+    for (const visited of [true, false]) {
+      const role = visited ? 'routeVisited' : 'route'
+      const order = visited ? 5 : 6
+      const options = { transparent: true, depthTest: false, depthWrite: false, fog: false }
+      const edges = []
+      const sites = []
+      coordinates.forEach((point, index) => {
+        if (point.visited !== visited) return
+        sites.push(positions[index])
+        if (index > 0 && point.index === coordinates[index - 1].index + 1) edges.push(positions[index - 1], positions[index])
+      })
+      if (edges.length) {
+        const material = visited ? coloredMaterial(LineBasicMaterial, palette, role, options)
+          : coloredMaterial(LineDashedMaterial, palette, role, { ...options, dashSize: size * 3, gapSize: size * 1.8 })
+        const path = new LineSegments(new BufferGeometry().setFromPoints(edges), material)
+        path.computeLineDistances()
+        path.renderOrder = order
+        result.add(path)
+      }
+      if (sites.length) {
+        const scale = visited ? 1.35 : 1
+        const ring = new RingGeometry(size * .6 * scale, size * scale, 22).rotateX(-Math.PI / 2)
+        const material = coloredMaterial(MeshBasicMaterial, palette, role, { ...options, side: DoubleSide })
+        const nodes = new InstancedMesh(ring, material, sites.length)
+        const matrix = new Matrix4()
+        sites.forEach(({ x, y, z }, index) => nodes.setMatrixAt(index, matrix.makeTranslation(x, y, z)))
+        nodes.renderOrder = order + 2
+        result.add(nodes)
+      }
+    }
+    return result
+  }
   if (coordinates.length > 1) {
     const geometry = new BufferGeometry().setFromPoints(positions)
     const material = coloredMaterial(LineDashedMaterial, palette, 'route', { dashSize: size * 3, gapSize: size * 1.8 })
@@ -256,28 +290,6 @@ function routeGroup(map, route, palette, emphasizeRoute) {
   coordinates.forEach((value, index) => nodes.setMatrixAt(index, matrix.makeTranslation(value.x, .3, -value.y)))
   result.add(nodes)
   return result
-}
-
-function compassMark(palette, role) {
-  const marker = new Group()
-  const ring = new RingGeometry(.57, .7, 36).rotateX(-Math.PI / 2)
-  marker.add(new Mesh(ring, coloredMaterial(MeshBasicMaterial, palette, role, { side: DoubleSide })))
-  const disc = new CircleGeometry(.56, 36).rotateX(-Math.PI / 2)
-  const surface = coloredMaterial(MeshBasicMaterial, palette, 'markerFill', { transparent: true, opacity: .88, side: DoubleSide })
-  marker.add(new Mesh(disc, surface))
-  const arrow = new Shape()
-  arrow.moveTo(.96, 0)
-  arrow.lineTo(-.31, .35)
-  arrow.lineTo(-.15, 0)
-  arrow.lineTo(-.31, -.35)
-  arrow.closePath()
-  const model = new Mesh(
-    new ShapeGeometry(arrow).rotateX(-Math.PI / 2),
-    coloredMaterial(MeshBasicMaterial, palette, role, { side: DoubleSide }),
-  )
-  model.position.y = .03
-  marker.add(model)
-  return marker
 }
 
 function draftCompassMark() {
@@ -359,10 +371,17 @@ export function createPointCloudRenderer(container, callbacks, { emphasizeRoute 
   const mouse = new Vector2()
   const ray = new Raycaster()
   const location = new Vector3()
-  const robot = compassMark(palette, 'robot')
+  const robotScene = new Scene()
+  const robot = new Group()
+  const dog = createRobotDogModel({ accent: palette.robot })
+  dog.rotation.x = -Math.PI / 2
+  robot.add(dog)
+  const keyLight = new DirectionalLight(0xffffff, 2.1)
+  keyLight.position.set(-4, 8, 5)
+  robotScene.add(robot, new AmbientLight(0xffffff, 1.5), keyLight)
   const target = draftCompassMark()
   robot.visible = target.visible = false
-  scene.add(robot, target)
+  scene.add(target)
 
   let map
   let mapSignature
@@ -380,6 +399,8 @@ export function createPointCloudRenderer(container, callbacks, { emphasizeRoute 
   let path
   let points
   let scan
+  let scanOverlay
+  let scanPointSize = 4
   let options = defaults
   let picking = false
   let following = false
@@ -419,6 +440,14 @@ export function createPointCloudRenderer(container, callbacks, { emphasizeRoute 
       personMarkers?.fitToViewport(camera, viewportWidth, viewportHeight, undefined, personObstacles)
       if (target.visible && viewportWidth > 0) target.scale.setScalar((camera.right - camera.left) / (camera.zoom * viewportWidth))
       renderer.render(scene, camera)
+      if (robot.visible && viewportWidth > 0) {
+        robot.scale.setScalar(Math.max(1, 46 * (camera.right - camera.left) / (camera.zoom * viewportWidth)))
+        // Draw the dog above the cloud while keeping depth between its own parts.
+        renderer.autoClear = false
+        renderer.clearDepth()
+        renderer.render(robotScene, camera)
+        renderer.autoClear = true
+      }
     }
     if (cursorDirty || (render && pointerEvent)) {
       cursorDirty = false
@@ -531,9 +560,11 @@ export function createPointCloudRenderer(container, callbacks, { emphasizeRoute 
   function setMarker(marker, value) {
     if (!value || !map) return
     const local = worldToMap(map, value.x, value.y)
-    marker.rotation.y = (value.yaw ?? 0) - (map.originYaw ?? 0)
-    marker.position.set(local.x, .42, -local.y)
-    marker.scale.setScalar(Math.max(.7, Math.min(3, Math.max(map.width, map.height) / 62)))
+    // ROS axes (x, y, z) map to scene axes (x, z, -y).
+    const heading = (value.yaw ?? 0) - (map.originYaw ?? 0)
+    const spatial = Number.isFinite(value.z)
+    marker.rotation.set(value.roll ?? 0, heading, -(value.pitch ?? 0), 'YZX')
+    marker.position.set(local.x, spatial ? value.z : marker === robot ? 0 : .42, -local.y)
   }
 
   function updateMarkers() {
@@ -582,7 +613,7 @@ export function createPointCloudRenderer(container, callbacks, { emphasizeRoute 
   function followNow() {
     if (!map || !pose) return
     const local = worldToMap(map, pose.x, pose.y)
-    const next = new Vector3(local.x, controls.target.y, -local.y)
+    const next = new Vector3(local.x, !topView && Number.isFinite(pose.z) ? pose.z : controls.target.y, -local.y)
     const delta = next.clone().sub(controls.target)
     controls.target.copy(next)
     camera.position.add(delta)
@@ -615,6 +646,53 @@ export function createPointCloudRenderer(container, callbacks, { emphasizeRoute 
     draw()
   }
 
+  function setScanPointSize(size) {
+    const nextSize = Number.isFinite(size) ? MathUtils.clamp(size, 1, 10) : 4
+    if (scanPointSize === nextSize) return
+    scanPointSize = nextSize
+    if (scanOverlay) {
+      scanOverlay.material.size = scanPointSize
+      draw()
+    }
+  }
+
+  function setScanPoints(samples) {
+    const count = Math.floor((samples?.length ?? 0) / 3)
+    if (!map || count === 0) {
+      if (scanOverlay) {
+        dispose(scanOverlay)
+        scanOverlay = null
+        draw()
+      }
+      return
+    }
+    if (!scanOverlay || scanOverlay.geometry.attributes.position.count < count) {
+      dispose(scanOverlay)
+      const capacity = Math.max(128, 2 ** Math.ceil(Math.log2(count)))
+      const position = new BufferAttribute(new Float32Array(capacity * 3), 3).setUsage(DynamicDrawUsage)
+      const geometry = new BufferGeometry().setAttribute('position', position)
+      const material = coloredMaterial(PointsMaterial, palette, 'liveScan', {
+        size: scanPointSize, sizeAttenuation: false, transparent: true, opacity: .94, depthWrite: false, fog: false,
+      })
+      scanOverlay = new Points(geometry, material)
+      scanOverlay.frustumCulled = false
+      scanOverlay.renderOrder = 3
+      scene.add(scanOverlay)
+    }
+    const { geometry } = scanOverlay
+    const position = geometry.attributes.position
+    let written = 0
+    for (let i = 0; i < count * 3; i += 3) {
+      const x = samples[i], y = samples[i + 1], z = samples[i + 2]
+      if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) continue
+      const local = worldToMap(map, x, y)
+      position.setXYZ(written++, local.x, z, -local.y)
+    }
+    geometry.setDrawRange(0, written)
+    position.needsUpdate = true
+    draw()
+  }
+
   function setLayers(value) {
     const previous = options
     options = { ...defaults, ...value }
@@ -637,10 +715,12 @@ export function createPointCloudRenderer(container, callbacks, { emphasizeRoute 
     isLight = value === 'light'
     renderer.setClearColor(palette.background)
     scene.fog?.color.set(palette.background)
-    scene.traverse(({ material }) => {
+    const recolor = ({ material }) => {
       const role = material?.userData?.appearanceRole
       if (role) material.color.set(palette[role])
-    })
+    }
+    scene.traverse(recolor)
+    robot.traverse(recolor)
     if (points) tintPoints(points, palette, isLight, cloudStyle)
     if (map?.archived || options.rasterFloor) updatePlan()
     draw()
@@ -661,7 +741,10 @@ export function createPointCloudRenderer(container, callbacks, { emphasizeRoute 
     ])
     const changed = mapSignature !== signature
     map = value
-    if (changed) updatePeople()
+    if (changed) {
+      setScanPoints(null)
+      updatePeople()
+    }
     mapSignature = signature
     const oldCloud = live
     const cloudChanged = oldCloud !== (cloud ?? null)
@@ -886,7 +969,7 @@ export function createPointCloudRenderer(container, callbacks, { emphasizeRoute 
   resize()
 
   return {
-    setMap, setLayers, setAppearance, setCloudStyle, setPose, setDraftPose, setRoute, setPeople,
+    setMap, setLayers, setAppearance, setCloudStyle, setPose, setScanPoints, setScanPointSize, setDraftPose, setRoute, setPeople,
     setPicking(value) {
       if (picking === value) return
       if (value && !topView) clearMomentum()
@@ -927,6 +1010,7 @@ export function createPointCloudRenderer(container, callbacks, { emphasizeRoute 
       controls.dispose()
       personMarkers?.dispose()
       for (const child of [...scene.children]) dispose(child)
+      dispose(robot)
       renderer.dispose()
       renderer.forceContextLoss()
       canvas.remove()

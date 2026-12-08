@@ -1,0 +1,18 @@
+ARG NODE_BASE=node:22-bookworm
+FROM ${NODE_BASE}
+
+ARG APP_UID=1000
+ARG APP_GID=1000
+RUN if [ "$APP_GID" != 1000 ]; then groupmod -g "$APP_GID" node; fi \
+    && if [ "$APP_UID" != 1000 ]; then usermod -u "$APP_UID" node; fi \
+    && command -v ssh >/dev/null
+
+ENV NODE_ENV=production
+WORKDIR /app
+COPY package.json localMapsPlugin.js ./
+COPY server ./server
+COPY node_modules ./node_modules
+COPY dist ./dist
+
+USER node
+CMD ["node", "server/index.js"]

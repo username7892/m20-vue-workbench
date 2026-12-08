@@ -10,8 +10,10 @@ const props = defineProps({
   route: Array,
   layers: Object,
   picking: Boolean,
+  requirePoseDrag: Boolean,
   pointPicking: Boolean,
   pointAdjusting: Boolean,
+  followMode: { type: Boolean, default: undefined },
   smoothFollow: Boolean,
   sceneStyle: Boolean,
   appearance: { type: String, default: 'dark' },
@@ -48,6 +50,10 @@ function applyPose() {
   viewer?.setPose(normalizedPose(props.pose))
 }
 
+function applyFollowMode() {
+  if (props.followMode !== undefined) viewer?.setFollowMode(props.followMode)
+}
+
 function applyDraftPose() {
   viewer?.setDraftPose(normalizedPose(props.draftPose))
 }
@@ -64,9 +70,9 @@ onMounted(() => {
       pointRightPicked: value => emit('point-right-picked', value),
       cursor: value => emit('cursor', value),
       count: value => emit('count', value),
-      following: value => emit('following', value),
+      following: (value, manual) => emit('following', value, manual),
       zoom: value => emit('zoom', value),
-    }, { smoothFollow: props.smoothFollow, sceneStyle: props.sceneStyle })
+    }, { smoothFollow: props.smoothFollow, sceneStyle: props.sceneStyle, requirePoseDrag: props.requirePoseDrag })
     viewer.setAppearance(props.appearance)
     viewer.setLayers(props.layers)
     applyMap()
@@ -76,6 +82,7 @@ onMounted(() => {
     viewer.setPicking(props.picking)
     viewer.setPointPicking(props.pointPicking)
     viewer.setPointAdjusting(props.pointAdjusting)
+    applyFollowMode()
   } catch {
     viewer?.dispose()
     viewer = null
@@ -97,6 +104,8 @@ watch(() => props.picking, value => viewer?.setPicking(value))
 watch(() => props.pointPicking, value => viewer?.setPointPicking(value))
 watch(() => props.pointAdjusting, value => viewer?.setPointAdjusting(value))
 watch(() => props.appearance, value => viewer?.setAppearance(value))
+watch(() => [props.followMode, props.map, props.pose, props.picking, props.pointPicking, props.pointAdjusting],
+  applyFollowMode, { flush: 'post' })
 
 defineExpose({
   reset: () => viewer?.reset(),

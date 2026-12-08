@@ -9,6 +9,7 @@ const props = defineProps({
   height: { type: Number, required: true },
   bottomInset: { type: Number, default: 0 },
   cameraConnected: { type: Boolean, default: true },
+  cameraSources: { type: Array, default: () => [] },
   speed: { type: Number, default: 0 },
   overlayOpacity: { type: Number, default: 0.8 },
   dockMinimapAtBottom: Boolean,
@@ -65,6 +66,7 @@ function cameraPanelWidth(hasMinimap) {
         class="pose-camera-panel"
         :style="{ width: `${cameraPanelWidth(Boolean($slots.minimap))}px`, '--camera-preview-opacity': overlayOpacity }"
         :connected="cameraOpen && cameraConnected"
+        :sources="cameraSources"
         :speed="speed"
         compact
       >

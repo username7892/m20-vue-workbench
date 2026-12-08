@@ -1,4 +1,11 @@
 import express from 'express'
+import { execFile } from 'node:child_process'
+import { createM20CameraSnapshot } from './m20CameraSnapshot.js'
+import { createM20LiveScanStream } from './m20LiveScan.js'
+import { createM20MapAsset } from './m20MapAsset.js'
+import { createM20OdometryStream } from './m20Odometry.js'
+import { m20NosSshArgs } from './m20NosSsh.js'
+import { createM20RouteMaps } from './m20RouteMaps.js'
 import { backendOrigin, createM20WorkspaceProxy, proxyRequest, requestPath } from './m20WorkspaceProxy.js'
 
 const routes = [
@@ -86,6 +93,24 @@ export function createM20ConsoleRouter(env = process.env) {
   const detection = backendOrigin(env.M20_DETECTION_URL, 'M20_DETECTION_URL')
   const router = express.Router({ caseSensitive: true })
   router.use('/api', requireSameOriginMutation)
+  router.get('/api/workbench/odom', createM20OdometryStream(env))
+  router.get('/api/workbench/scan', createM20LiveScanStream(env))
+  const nos = m20NosSshArgs(env)
+  router.get('/api/workbench/mapping-ready', (req, res) => {
+    if (!nos) return failure(res, 503, '106 的 SSH 连接未配置')
+    execFile('ssh', [...nos, 'sudo -n /usr/local/sbin/m20-start-named-map --check'], { timeout: 8000 }, error => {
+      if (error) {
+        if (error.code === 255 || error.killed) return failure(res, 503, '暂时无法通过 SSH 连接 106，请检查机器人网络')
+        return failure(res, 409, '106 的命名建图权限未就绪，请由管理员安装命名建图授权')
+      }
+      res.json({ ready: true })
+    })
+  })
+  router.get('/api/workbench/cameras/:camera/snapshot', createM20CameraSnapshot(backend))
+  router.get('/api/workbench/maps', createM20MapAsset(env, 'catalog'))
+  router.get('/api/workbench/maps/:id/cloud', createM20MapAsset(env, 'cloud'))
+  router.get('/api/workbench/maps/:id/grid', createM20MapAsset(env, 'grid'))
+  router.use('/api/workbench/route-maps', createM20RouteMaps(env, backend))
   router.use('/api/m20', createM20WorkspaceProxy(backend?.href))
   router.use('/api/m20-detection', allowlistedProxy(detection, detectionScope, detectionRoutes, '检测源控制服务未配置'))
   router.use('/api', allowlistedProxy(backend, consoleScope, routes, 'M20 后端未配置'))

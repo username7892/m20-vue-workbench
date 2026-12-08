@@ -1,7 +1,9 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { ChevronDown, Plus, X } from 'lucide-vue-next'
+import { requestId } from '../../m20-console/api'
 import InspectionRouteEditor from './InspectionRouteEditor.vue'
+import { useRobotInspectionRoutes } from './useRobotInspectionRoutes.js'
 
 const props = defineProps({
   taskStore: { type: Object, required: true },
@@ -13,8 +15,11 @@ const props = defineProps({
   routeId: { type: String, default: '' },
   active: Boolean,
   emergency: Boolean,
+  real: Boolean,
+  mapCatalog: Object,
+  mapCatalogError: String,
 })
-const emit = defineEmits(['open-route', 'close-route'])
+const emit = defineEmits(['open-route', 'close-route', 'open-run'])
 
 const statuses = [
   ['all', '全部任务'], ['pending', '待执行'], ['running', '执行中'],
@@ -27,34 +32,45 @@ const dateFormat = new Intl.DateTimeFormat('zh-CN', {
 })
 
 const { tasks, storageError, persist } = props.taskStore
+const currentCatalog = computed(() => props.mapCatalogError ? null : props.mapCatalog)
+const robot = useRobotInspectionRoutes(computed(() => props.active && props.real), currentCatalog, tasks)
+const visibleTasks = computed(() => props.real
+  ? [...tasks.value.filter(task => !task.gosRouteId), ...robot.tasks.value] : tasks.value.filter(task => !task.gosRouteId))
+const availableMaps = computed(() => props.real ? (currentCatalog.value?.maps ?? []).map(id => ({ id, label: id })) : props.maps)
+const availableRobots = computed(() => props.real ? [{ id: 'm20', name: 'M20' }, ...props.robots] : props.robots)
 const search = ref('')
 const statusFilter = ref('all')
 const robotFilter = ref('')
+const mapFilter = ref('')
 const dialog = ref(null)
 const dialogMode = ref('')
 const selectedId = ref('')
+const saving = ref(false)
+const submissionError = ref('')
 let timer = 0
 
-const robotNames = computed(() => Object.fromEntries(props.robots.map(robot => [robot.id, robot.name])))
-const selectedTask = computed(() => tasks.value.find(task => task.id === selectedId.value))
-const editorTask = computed(() => tasks.value.find(task => task.id === props.routeId) ?? null)
-const canEditRoute = computed(() => props.routeId === 'new' || Boolean(editorTask.value && !isInProgress(editorTask.value)))
+const robotNames = computed(() => Object.fromEntries(availableRobots.value.map(robot => [robot.id, robot.name])))
+const selectedTask = computed(() => visibleTasks.value.find(task => task.id === selectedId.value))
+const copying = computed(() => props.routeId.startsWith('copy:'))
+const editorTask = computed(() => visibleTasks.value.find(task => task.id === (copying.value ? props.routeId.slice(5) : props.routeId)) ?? null)
+const canEditRoute = computed(() => props.routeId === 'new' || Boolean(editorTask.value && (copying.value || !isInProgress(editorTask.value))))
 const runningTask = computed(() => tasks.value.find(task => task.status === 'running'))
+const onMap = computed(() => visibleTasks.value.filter(task => !mapFilter.value || task.mapId === mapFilter.value))
 const counts = computed(() => {
-  const result = { all: tasks.value.length }
-  for (const task of tasks.value) result[task.status] = (result[task.status] || 0) + 1
+  const result = { all: onMap.value.length }
+  for (const task of onMap.value) result[task.status] = (result[task.status] || 0) + 1
   return result
 })
 const filtered = computed(() => {
   const keyword = search.value.trim().toLowerCase()
-  return tasks.value.filter(task =>
+  return onMap.value.filter(task =>
     (statusFilter.value === 'all' || task.status === statusFilter.value) &&
     (!robotFilter.value || task.robotId === robotFilter.value) &&
     (!keyword || [task.name, task.scene, task.description, ...task.points.map(pointName)]
       .some(value => typeof value === 'string' && value.toLowerCase().includes(keyword))),
   )
 })
-const hasFilters = computed(() => Boolean(search.value || robotFilter.value || statusFilter.value !== 'all'))
+const hasFilters = computed(() => Boolean(search.value || robotFilter.value || mapFilter.value || statusFilter.value !== 'all'))
 const dialogTitle = computed(() => ({
   delete: '删除任务', run: '模拟执行',
 })[dialogMode.value])
@@ -68,6 +84,7 @@ function clearFilters() {
   search.value = ''
   statusFilter.value = 'all'
   robotFilter.value = ''
+  mapFilter.value = ''
 }
 
 function isInProgress(task) {
@@ -89,14 +106,33 @@ async function openDialog(mode, task) {
   if (props.active && dialog.value && !dialog.value.open) dialog.value.showModal()
 }
 
-function saveTask(route) {
-  if (!props.active || !canEditRoute.value) return
+async function saveTask(route) {
+  if (!props.active || !canEditRoute.value || saving.value) return
   const existing = editorTask.value
-  const metadata = existing ?? {
+  const newMetadata = {
     robotId: props.robots[0]?.id ?? '', description: '', rounds: 1, dwell: 8, failure: '停止任务', actions: [],
   }
+  if (props.real) {
+    saving.value = true
+    submissionError.value = ''
+    const routeId = props.routeId
+    const copy = copying.value
+    try {
+      const saved = await robot.save(route, existing, copy)
+      // Keep names and local task details that are not part of a GOS route.
+      const previous = tasks.value.find(task => task.gosRouteId === saved.id || (!copy && task.id === existing?.id))
+      const row = { ...newMetadata, ...previous, ...route, gosRouteId: saved.id, id: previous?.id || requestId(), status: 'pending', completed: 0, updated: Date.now() }
+      tasks.value = [row, ...tasks.value.filter(task => task.id !== row.id)]
+      persist()
+      if (props.active && props.real && props.routeId === routeId) { clearFilters(); emit('close-route') }
+    } catch (error) {
+      submissionError.value = error.message
+    } finally { saving.value = false }
+    return
+  }
+  const metadata = existing ?? newMetadata
   const task = {
-    ...metadata, ...route, id: existing?.id || crypto.randomUUID(),
+    ...metadata, ...route, id: existing?.id || requestId(),
     status: 'pending', completed: 0, updated: Date.now(),
   }
   if (existing) tasks.value = tasks.value.map(item => item.id === task.id ? task : item)
@@ -107,8 +143,9 @@ function saveTask(route) {
 }
 
 function copyTask(task) {
+  if (task.gosRoute) { emit('open-route', `copy:${task.id}`); return }
   tasks.value = [{
-    ...task, id: crypto.randomUUID(), name: `${task.name.slice(0, 75)}（副本）`,
+    ...task, id: requestId(), name: `${task.name.slice(0, 75)}（副本）`,
     points: task.points.map(point => typeof point === 'string' ? point : {
       ...point,
       ...(point.config && { config: { ...point.config } }),
@@ -119,11 +156,23 @@ function copyTask(task) {
   persist()
 }
 
-function removeTask() {
-  if (!selectedTask.value || isInProgress(selectedTask.value)) return
-  tasks.value = tasks.value.filter(task => task.id !== selectedId.value)
-  persist()
-  dialog.value.close()
+async function removeTask() {
+  const task = selectedTask.value
+  if (!task || isInProgress(task) || saving.value) return
+  submissionError.value = ''
+  saving.value = true
+  try {
+    if (task.gosRoute) await robot.remove(task)
+    tasks.value = tasks.value.filter(item => item.id !== task.id && (!task.gosRoute || item.gosRouteId !== task.id))
+    persist()
+    dialog.value?.close()
+  } catch (error) { submissionError.value = error.message }
+  finally { saving.value = false }
+}
+
+function executeTask(task) {
+  if (task.gosRoute) emit('open-run', task.id)
+  else void openDialog('run', task)
 }
 
 function updateRun(task, status) {
@@ -161,13 +210,20 @@ watch(() => props.emergency, value => {
 watch(() => props.active, value => {
   if (!value && dialog.value?.open) dialog.value.close()
 })
+watch([() => props.routeId, () => props.real], () => {
+  robot.reset()
+  submissionError.value = ''
+})
+watch(() => props.real, clearFilters)
 onBeforeUnmount(() => window.clearTimeout(timer))
 </script>
 
 <template>
   <section class="inspection-tasks" :aria-labelledby="routeId ? undefined : 'inspection-tasks-title'">
-    <InspectionRouteEditor v-if="active && routeId && canEditRoute" :key="routeId" :task="editorTask" :maps="maps"
-      :appearance="appearance" :cloud-style="cloudStyle" :catalog-status="catalogStatus"
+    <InspectionRouteEditor v-if="active && routeId && canEditRoute" :key="routeId" :task="editorTask" :maps="availableMaps"
+      :appearance="appearance" :cloud-style="cloudStyle" :catalog-status="real ? (mapCatalogError ? 'error' : mapCatalog ? 'ready' : 'loading') : catalogStatus"
+      :real="real" :catalog-error="real ? mapCatalogError : ''" :active-map-id="real ? currentCatalog?.activeId : ''"
+      :copy="copying" :saving="saving" :submission-error="submissionError"
       @save="saveTask" @cancel="emit('close-route')" />
     <section v-else-if="routeId" class="task-list" aria-labelledby="unavailable-route-title">
       <header class="task-list-header"><h3 id="unavailable-route-title">巡检路线</h3></header>
@@ -195,7 +251,7 @@ onBeforeUnmount(() => window.clearTimeout(timer))
       </button>
     </div>
 
-    <div class="task-filters" role="search" aria-label="任务筛选">
+    <div class="task-filters" :class="{ 'with-map-filter': real }" role="search" aria-label="任务筛选">
       <label class="task-field task-search">
         <span>搜索任务</span>
         <input v-model="search" type="search" placeholder="任务名称、巡检点或场景">
@@ -216,7 +272,17 @@ onBeforeUnmount(() => window.clearTimeout(timer))
         <span class="task-select">
           <select v-model="robotFilter">
             <option value="">全部机器狗</option>
-            <option v-for="robot in robots" :key="robot.id" :value="robot.id">{{ robot.name }}</option>
+            <option v-for="robot in availableRobots" :key="robot.id" :value="robot.id">{{ robot.name }}</option>
+          </select>
+          <ChevronDown :size="15" aria-hidden="true" />
+        </span>
+      </label>
+      <label v-if="real" class="task-field">
+        <span>巡检地图</span>
+        <span class="task-select">
+          <select v-model="mapFilter" aria-label="按巡检地图筛选">
+            <option value="">全部地图</option>
+            <option v-for="map in availableMaps" :key="map.id" :value="map.id">{{ map.label }}</option>
           </select>
           <ChevronDown :size="15" aria-hidden="true" />
         </span>
@@ -225,11 +291,12 @@ onBeforeUnmount(() => window.clearTimeout(timer))
     </div>
 
     <p v-if="storageError" class="task-error" role="alert">{{ storageError }}</p>
+    <p v-if="real && robot.error.value" class="task-error" role="alert">{{ robot.error.value }}</p>
 
     <section class="task-list" aria-labelledby="task-list-title">
       <header class="task-list-header">
         <h3 id="task-list-title">任务列表</h3>
-        <p aria-live="polite">显示 {{ filtered.length }} / {{ tasks.length }} 项</p>
+        <p aria-live="polite">显示 {{ filtered.length }} / {{ visibleTasks.length }} 项</p>
       </header>
 
       <table v-if="filtered.length" aria-labelledby="task-list-title">
@@ -251,19 +318,19 @@ onBeforeUnmount(() => window.clearTimeout(timer))
             </td>
             <td class="task-context" data-label="巡检配置">
               <span>{{ task.points.length }} 个巡检点 · {{ task.rounds }} 轮</span>
-              <p>默认停留 {{ task.dwell }} 秒</p>
-              <p>异常：{{ task.failure }}</p>
+              <p v-if="task.dwell != null">默认停留 {{ task.dwell }} 秒</p>
+              <p v-if="task.failure">异常：{{ task.failure }}</p>
             </td>
             <td data-label="状态">
               <span class="task-status" :data-status="task.status">{{ statusLabels[task.status] }}</span>
               <p v-if="isInProgress(task)" class="task-progress">{{ task.completed }} / {{ totalPoints(task) }} 点</p>
             </td>
             <td class="task-time" data-label="更新时间">
-              <time :datetime="new Date(task.updated).toISOString()">{{ dateFormat.format(task.updated) }}</time>
+              <time v-if="task.updated" :datetime="new Date(task.updated).toISOString()">{{ dateFormat.format(task.updated) }}</time><span v-else>—</span>
             </td>
             <td class="task-operation-cell">
               <div class="task-operations">
-                <button type="button" class="task-button task-primary" @click="openDialog('run', task)">
+                <button type="button" class="task-button task-primary" :disabled="task.gosRoute && !isInProgress(task) && (!task.mapId || task.mapId !== currentCatalog?.activeId)" @click="executeTask(task)">
                   {{ isInProgress(task) ? '进度' : '执行' }}
                 </button>
                 <button type="button" class="task-button" :disabled="isInProgress(task)" @click="emit('open-route', task.id)">编辑</button>
@@ -275,9 +342,9 @@ onBeforeUnmount(() => window.clearTimeout(timer))
         </tbody>
       </table>
       <div v-else class="task-empty">
-        <p>{{ tasks.length ? '没有符合条件的任务。' : '暂无巡检任务。' }}</p>
-        <button type="button" class="task-button" @click="tasks.length ? clearFilters() : emit('open-route', 'new')">
-          {{ tasks.length ? '清除筛选' : '新建任务' }}
+        <p>{{ visibleTasks.length ? '没有符合条件的任务。' : '暂无巡检任务。' }}</p>
+        <button type="button" class="task-button" @click="visibleTasks.length ? clearFilters() : emit('open-route', 'new')">
+          {{ visibleTasks.length ? '清除筛选' : '新建任务' }}
         </button>
       </div>
     </section>
@@ -290,9 +357,10 @@ onBeforeUnmount(() => window.clearTimeout(timer))
 
       <template v-if="dialogMode === 'delete' && selectedTask">
         <p class="task-dialog-text">确定删除「{{ selectedTask.name }}」？</p>
+        <p v-if="submissionError" class="task-error" role="alert">{{ submissionError }}</p>
         <div class="task-dialog-actions">
           <button type="button" class="task-button" @click="dialog.close()">取消</button>
-          <button type="button" class="task-button task-danger" @click="removeTask">确认删除</button>
+          <button type="button" class="task-button task-danger" :disabled="saving" @click="removeTask">确认删除</button>
         </div>
       </template>
 

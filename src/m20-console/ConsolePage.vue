@@ -16,19 +16,22 @@ import DockCoordinates from './DockCoordinates.vue'
 import { createRouteEditor,routeEditorKey } from './routeEditor'
 import { isAutonomousRoute } from './routeModel'
 import { workbenchTools } from './sections.js'
+import { routesForMap } from './routeMaps'
+import type { WorkbenchMapCatalog } from '../workbench/useWorkbenchMapCatalog'
 const layout=inject(layoutKey,ref<'cockpit'|'handheld'>('cockpit'))
 const mainView=ref<'video'|'map'>('video')
 const mapVisited=ref(false)
 function showWorkspace(value:'video'|'map') {mainView.value=value;if(value==='map')mapVisited.value=true;panel.value=null;confirmed.value=false;editor.state.adding=false}
 
-const props = defineProps<{ view: string }>()
+const props = defineProps<{ view: string; requestedRouteId?: string; editRoutes?: boolean; focusDock?: boolean; mapCatalog: WorkbenchMapCatalog | null; mapCatalogError?: string }>()
 const videoAvailable = computed(() => props.view === 'video')
 type Tool = 'tasks' | 'maps' | 'rfid' | 'detections' | 'sensors' | 'routes' | 'schedule'
 const panel = ref<Tool | null>(null)
 const toolTitles = { tasks: '巡检任务', maps: '地图管理', rfid: 'RFID 设置', detections: '检测设置', sensors: '传感器状态设置',routes:'路线与点位编辑',schedule:'周期巡检' }
 function toggleTool(tool: Tool) { if(tool!=='routes')editor.state.adding=false;if(tool==='maps'){mainView.value='map';mapVisited.value=true};panel.value = panel.value === tool ? null : tool; confirmed.value = false }
 const store = inject(consoleKey)!
-const editor=createRouteEditor(store);provide(routeEditorKey,editor)
+const mapCatalog = computed(() => props.mapCatalogError ? null : props.mapCatalog)
+const editor=createRouteEditor(store,mapCatalog);provide(routeEditorKey,editor)
 const customMotion=ref(false)
 
 // ---------------- 巡检录制 ----------------
@@ -107,7 +110,19 @@ const serverPatrolRoute=ref('')
 onMounted(async()=>{try{serverPatrolRoute.value=(await request<{routeId:string}>('/api/patrol/last-route'))?.routeId||''}catch{/* Keep the existing selection if the preference cannot be read. */}})
 const mode = ref<TaskMode>('PATROL')
 const confirmed = ref(false)
-const selectedRoute = computed(() => store.routes.data?.find(r => r.id === selectedRouteId.value))
+const routeError = computed(() => store.routes.error || store.routeMaps.error || props.mapCatalogError)
+const eligibleRoutes = computed(() => store.routes.stale || store.routeMaps.stale ? []
+  : routesForMap(store.routes.data, store.routeMaps.data, mapCatalog.value?.activeId || ''))
+const selectedRoute = computed(() => eligibleRoutes.value.find(r => r.id === selectedRouteId.value))
+const dockMapId = computed(() => mode.value === 'CHARGE' ? selectedRoute.value?.points[0]?.mapId
+  : selectedRoute.value?.points.find(point => point.pointTask?.action === 'CHARGE')?.mapId)
+const dockCoordinates = ref<HTMLElement | null>(null)
+watch(() => props.focusDock, focus => { if (focus) mode.value = 'PATROL' }, { immediate: true })
+watch(() => props.focusDock && selectedRoute.value?.id === props.requestedRouteId ? dockCoordinates.value : null, card => {
+  if (!card) return
+  card.focus({ preventScroll: true })
+  card.scrollIntoView({ block: 'start', inline: 'nearest' })
+}, { flush: 'post' })
 const fresh = computed(() => !store.health.stale && !store.robot.stale && !store.routes.stale && !store.task.stale && store.robot.data?.reachable && !store.robot.data?.stale && store.now - store.robot.updatedAt < 15000)
 const blocked = computed(() => {
   if(store.configuration.uncertain)return '上次保存结果未知，请先读取服务器版本核对'
@@ -131,16 +146,28 @@ const blocked = computed(() => {
 })
 watch([selectedRouteId, mode,customMotion,()=>selectedRoute.value?.version], () => { confirmed.value = false })
 watch(()=>store.dockPreview?.revision,()=>{confirmed.value=false})
-watch([()=>store.routes.data,()=>store.task.data,serverPatrolRoute],([routes,task])=>{
-  if(!routes)return
+let appliedRequest = ''
+watch(() => props.requestedRouteId, () => { appliedRequest = ''; routeChosenManually.value = false })
+watch([eligibleRoutes,()=>store.routes.data,()=>store.task.data,serverPatrolRoute,()=>props.requestedRouteId],([routes,allRoutes,task,,requested])=>{
+  if (requested && requested !== appliedRequest) {
+    const route = allRoutes?.find(item => item.id === requested)
+    if (route && routes.some(item => item.id === requested)) {
+      appliedRequest = requested
+      selectedRouteId.value = requested
+      routeChosenManually.value = true
+      if (props.editRoutes && !editor.state.dirty) editor.load(route)
+      return
+    }
+  }
   const observed=observedPatrolRoute(routes,task)
   if(observed&&task&&['RUNNING','PAUSED'].includes(task.status)){rememberPatrolRoute(observed);serverPatrolRoute.value=observed}
   if(!routeChosenManually.value||!routes.some(r=>r.id===selectedRouteId.value))selectedRouteId.value=defaultPatrolRoute(routes,task,serverPatrolRoute.value)
 },{immediate:true})
-watch(() => props.view, view => {
+watch([() => props.view, () => props.editRoutes], ([view, editRoutes]) => {
   confirmed.value = false
   editor.state.adding = false
-  panel.value = Object.hasOwn(workbenchTools, view) ? (workbenchTools as Partial<Record<string, Tool>>)[view] ?? null : null
+  panel.value = view === 'tasks' && editRoutes ? 'routes'
+    : Object.hasOwn(workbenchTools, view) ? (workbenchTools as Partial<Record<string, Tool>>)[view] ?? null : null
   if (view !== 'video') {
     mainView.value = 'map'
     mapVisited.value = true
@@ -179,7 +206,7 @@ function chargePanel() {mode.value='CHARGE';panel.value='tasks';confirmed.value=
 
 <template>
   <div class="cockpit" :class="{ 'has-tool': panel, 'handheld-cockpit':layout==='handheld' }">
-  <VideoPanel :map-visible="mainView==='map'" :video-available="videoAvailable" @workspace="showWorkspace"><MapWorkspace v-if="mapVisited"/></VideoPanel>
+  <VideoPanel :map-visible="mainView==='map'" :video-available="videoAvailable" @workspace="showWorkspace"><MapWorkspace v-if="mapVisited" :route-mode="panel==='routes'"/></VideoPanel>
   <nav class="tool-rail" aria-label="操作工具"><button data-testid="tool-tasks" :aria-pressed="panel === 'tasks'" @click="toggleTool('tasks')"><span>⌖</span>巡检任务</button><button data-testid="tool-routes" :aria-pressed="panel==='routes'" @click="openEditor"><span>⌁</span>路线编辑</button><button data-testid="tool-schedule" :aria-pressed="panel==='schedule'" @click="toggleTool('schedule')"><span>◷</span>周期巡检</button><button data-testid="tool-rfid" :aria-pressed="panel === 'rfid'" @click="toggleTool('rfid')"><span>▤</span>RFID设置</button><button data-testid="tool-detections" :aria-pressed="panel === 'detections'" @click="toggleTool('detections')"><span>◎</span>检测设置</button><button data-testid="tool-sensors" :aria-pressed="panel === 'sensors'" @click="toggleTool('sensors')"><span>◈</span>传感器状态</button><button data-testid="tool-maps" :aria-pressed="panel === 'maps'" @click="toggleTool('maps')"><span>▧</span>地图管理</button></nav>
   <aside v-if="panel" class="tool-drawer" :class="{'route-editor-drawer':panel==='routes','map-tools-drawer':panel==='maps'}" :aria-label="toolTitles[panel]"><header class="drawer-heading"><h1>{{ toolTitles[panel] }}</h1><button data-testid="tool-close" aria-label="关闭工具面板" @click="panel = null; confirmed = false;editor.state.adding=false"><span>✕</span></button></header><div class="drawer-body">
 
@@ -192,12 +219,15 @@ function chargePanel() {mode.value='CHARGE';panel.value='tasks';confirmed.value=
     <p v-if="store.robot.error" class="notice error">机器人：{{ store.robot.error }} · 保留上次数据，不代表当前设备状态。</p>
     <div class="work-grid">
       <section class="panel"><div class="panel-title"><span class="section-index">01</span><h2>任务控制</h2><span class="tag">显式启动</span></div>
-        <label class="field">巡检路线<select v-model="selectedRouteId" data-testid="route-select" :disabled="store.busy" @change="routeChosenManually=true"><option value="">{{ store.routes.loading ? '正在读取路线…' : '请选择路线' }}</option><option v-for="route in store.routes.data" :key="route.id" :value="route.id">{{ route.name }} · v{{ route.version }}</option></select></label>
-        <p v-if="store.routes.error" class="error-text">{{ store.routes.error }}</p><p v-else-if="!store.routes.loading && !store.routes.data?.length" class="muted">暂无路线，请在旧路线编辑器创建。</p>
+        <label class="field">巡检地图 <strong>{{ mapCatalog?.activeId || '未读取到活动地图' }}</strong></label>
+        <label class="field">巡检路线<select v-model="selectedRouteId" data-testid="route-select" :disabled="store.busy || !eligibleRoutes.length" @change="routeChosenManually=true"><option value="">{{ store.routes.loading || store.routeMaps.loading ? '正在读取路线…' : '请选择路线' }}</option><option v-for="route in eligibleRoutes" :key="route.id" :value="route.id">{{ route.name }} · v{{ route.version }}</option></select></label>
+        <p v-if="routeError" class="error-text">{{ routeError }}</p><p v-else-if="mapCatalog?.activeId && !store.routes.loading && !store.routeMaps.loading && !eligibleRoutes.length" class="muted">当前地图暂无路线。可在路线编辑中创建路线或设置已有路线的所属地图。</p>
         <label class="field">任务模式<select v-model="mode" :disabled="store.busy"><option value="PATROL">避障巡检 · 整条路线</option><option value="CHARGE">一键充电 · 地图标定点</option></select></label>
         <label v-if="mode==='PATROL'" class="site-confirm"><input v-model="customMotion" data-testid="custom-motion" type="checkbox" :disabled="store.busy"><span>按点位参数执行<small>保留直线/楼梯、速度、姿态及朝向；不自动改成平地低速</small></span></label>
         <p class="hint">巡检不默认回桩；充电使用地图已保存的标定。</p>
-        <DockCoordinates v-if="selectedRoute?.points.length&&(mode==='CHARGE'||selectedRoute.points.some(p=>p.pointTask?.action==='CHARGE'))" :map-id="mode==='CHARGE'?selectedRoute.points[0]!.mapId:selectedRoute.points[selectedRoute.points.length-1]!.mapId"/>
+        <section v-if="dockMapId !== undefined" id="dock-coordinates" ref="dockCoordinates" tabindex="-1" aria-label="回充接近点核对">
+          <DockCoordinates :map-id="dockMapId" />
+        </section>
         <label class="site-confirm"><input v-model="confirmed" data-testid="site-confirm" type="checkbox" :disabled="store.busy"><span><strong>现场安全条件已确认</strong><small>通道清空，急停可用，操作员在场</small></span></label>
         <button class="primary full" data-testid="start-task" :disabled="!!blocked" @click="launch">{{ store.busy ? '等待后端结果…' : mode === 'CHARGE' ? '确认并启动充电' : '确认并启动巡检' }}</button>
         <p class="hint warning">{{ blocked || '启动后机器人可能运动；仍需下一步确认。' }}</p>
@@ -253,7 +283,7 @@ function chargePanel() {mode.value='CHARGE';panel.value='tasks';confirmed.value=
   <MapTools v-if="panel==='maps'" @open-map="showWorkspace('map')"/>
 
   <OperatorSettings v-if="panel === 'rfid' || panel === 'detections' || panel === 'sensors'" :kind="panel === 'detections' ? 'detection' : panel" />
-  <RouteEditor v-if="panel==='routes'" @pick="pickRoutePoints" @saved="id=>{selectedRouteId=id;routeChosenManually=true}"/>
+  <RouteEditor v-if="panel==='routes'" :map-catalog-error="mapCatalogError" @pick="pickRoutePoints" @saved="id=>{selectedRouteId=id;routeChosenManually=true}"/>
   <SchedulePanel v-if="panel==='schedule'"/>
   </div></aside>
   <div v-if="!panel && (store.operationError || store.pendingLaunch)" class="cockpit-alert" role="alert">{{ store.operationError || '上一启动结果未确认' }}<button @click="toggleTool('tasks')">查看任务</button></div>

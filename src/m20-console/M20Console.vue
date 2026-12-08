@@ -20,7 +20,7 @@ import './themes.css'
 import './handheld.css'
 import './editor.css'
 
-const props = defineProps({ section: { type: String, default: 'overview' } })
+const props = defineProps({ section: { type: String, default: 'overview' }, routeId: String, editRoutes: Boolean, focusDock: Boolean, mapCatalog: Object, mapCatalogError: String })
 const emit = defineEmits(['navigate'])
 const active = ref(true)
 
@@ -76,7 +76,8 @@ const robotFresh = computed(() => !store.robot.stale && store.robot.data?.reacha
         <div v-else-if="page.page === 'sensors'" class="console-device-page">
           <OperatorSettings kind="sensors" />
         </div>
-        <ConsolePage v-else :view="page.view" />
+        <ConsolePage v-else :view="page.view" :requested-route-id="routeId" :edit-routes="editRoutes" :focus-dock="focusDock"
+          :map-catalog="mapCatalog" :map-catalog-error="mapCatalogError" />
       </div>
       <InspectionStatusBar />
     </div>

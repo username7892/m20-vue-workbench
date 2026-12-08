@@ -4,6 +4,7 @@ import { Radio } from 'lucide-vue-next'
 
 const props = defineProps({
   connected: Boolean,
+  live: Boolean,
   pose: { type: Object, default: null },
   speed: { type: Number, default: 0 },
 })
@@ -16,20 +17,24 @@ const degrees = value => Number.isFinite(value) ? value * 180 / Math.PI : NaN
 const positions = computed(() => [
   { label: 'X 坐标', value: reading(props.pose?.x, 2, 'm') },
   { label: 'Y 坐标', value: reading(props.pose?.y, 2, 'm') },
+  ...(props.live ? [{ label: 'Z 坐标', value: reading(props.pose?.z, 2, 'm') }] : []),
   { label: '航向', value: reading(degrees(props.pose?.yaw), 1, '°') },
   { label: '横滚', value: reading(degrees(props.pose?.roll), 1, '°') },
   { label: '俯仰', value: reading(degrees(props.pose?.pitch), 1, '°') },
-  { label: '线速度', value: reading(props.speed, 2, 'm/s') },
+  ...(!props.live ? [{ label: '线速度', value: reading(props.speed, 2, 'm/s') }] : []),
 ])
 </script>
 
 <template>
-  <section class="panel chassis-panel" aria-label="底盘姿态">
-    <div class="chassis-title"><h2><Radio :size="17" :stroke-width="1.8" aria-hidden="true" />底盘姿态</h2><span>{{ connected ? '模拟遥测' : '待连接' }}</span></div>
+  <section class="panel chassis-panel" :aria-label="live ? 'M20 实机位姿' : '模拟底盘姿态'">
+    <div class="chassis-title">
+      <h2><Radio :size="17" :stroke-width="1.8" aria-hidden="true" />{{ live ? 'M20 实机位姿' : '底盘姿态' }}</h2>
+      <span>{{ live ? (pose?.frame || '/ODOM') : (connected ? '模拟遥测' : '待连接') }}</span>
+    </div>
     <dl v-if="connected" class="chassis-data">
       <div v-for="item in positions" :key="item.label"><dt>{{ item.label }}</dt><dd>{{ item.value }}</dd></div>
     </dl>
-    <p v-else class="chassis-empty">连接机器狗后显示遥测</p>
+    <p v-else class="chassis-empty">{{ live ? '等待 /ODOM 位姿数据' : '连接机器狗后显示遥测' }}</p>
   </section>
 </template>
 

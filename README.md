@@ -41,3 +41,30 @@ npm start
 ```
 
 构建产物位于 `dist/`，应用入口位于 `src/workbench/main.js`。`npm run preview` 也可在本机预览构建。开发、预览与 `npm start` 默认监听 `127.0.0.1:5178`。使用 `npm test` 验证 M20 请求转发、会话、录像流和旧页面跳转。
+
+## GOS Docker 部署
+
+在能访问 npm 的开发机上，从已提交的版本准备发布包。
+
+```sh
+bash scripts/prepare-docker-release.sh HEAD /tmp/m20-workbench-release.tar.gz
+```
+
+把发布包解压到 GOS 的发布目录。工作台通过主机网络访问 GOS 上已有的 Spring Boot 和媒体服务，部署使用端口 `5178`。无外网的 GOS 可以提前从联网电脑传入与 GOS 架构匹配的 `node:22-bookworm` 镜像，再使用 `docker load` 导入。
+
+为 Compose 配置下列环境变量。SSH 密钥和 `known_hosts` 使用 GOS 已有文件，只读挂载。
+
+```dotenv
+M20_LISTEN_HOST=172.20.21.2
+M20_WORKBENCH_PORT=5178
+M20_ODOM_SSH_HOST=user@10.21.31.106
+M20_NOS_SSH_KEY=/home/user/.ssh/id_ed25519
+M20_NOS_KNOWN_HOSTS=/home/user/.ssh/known_hosts
+M20_DATA_DIRECTORY=/home/user/dh_code/m20-workbench-deploy/data
+M20_RUN_UID=1003
+M20_RUN_GID=1003
+```
+
+UID 和 GID 使用 GOS 上运行服务的账号。数据根目录需要包含 `route-maps/`、`local-maps/` 和 `pose-demo/`。首次迁移时，把本机 `.m20-route-maps/`、`local-maps/` 和 `public/pose-demo/` 的内容分别复制到这三个目录。`route-maps/` 对运行账号开放写入，用于保存路线和 106 地图的绑定。这些数据目录独立于每次发布。
+
+在发布目录运行 `docker compose --env-file /path/to/gos.env up -d --build`。打开 [GOS 巡检工作台](http://172.20.21.2:5178/inspection)。实机建图还使用 GOS 网关的命名建图命令和 106 上既有的命名建图授权。

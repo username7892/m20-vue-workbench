@@ -1,0 +1,48 @@
+services:
+  workbench:
+    image: ${M20_WORKBENCH_IMAGE:-m20-vue-workbench:local}
+    build:
+      context: .
+      args:
+        APP_UID: ${M20_RUN_UID:-1000}
+        APP_GID: ${M20_RUN_GID:-1000}
+        NODE_BASE: ${M20_NODE_BASE:-node:22-bookworm}
+    network_mode: host
+    init: true
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      PORT: ${M20_WORKBENCH_PORT:-5178}
+      M20_LISTEN_HOST: ${M20_LISTEN_HOST:?Set the GOS LAN IP}
+      M20_BACKEND_URL: ${M20_BACKEND_URL:-http://127.0.0.1:8080}
+      M20_ODOM_SSH_HOST: ${M20_ODOM_SSH_HOST:?Set the NOS SSH destination}
+      M20_ODOM_SSH_IDENTITY_FILE: /run/m20-ssh/identity
+      M20_ODOM_SSH_KNOWN_HOSTS: /run/m20-ssh/known_hosts
+      M20_ROUTE_MAPS_DIRECTORY: /app/.m20-route-maps
+    volumes:
+      - type: bind
+        source: ${M20_NOS_SSH_KEY:?Set the GOS SSH identity path}
+        target: /run/m20-ssh/identity
+        read_only: true
+        bind: { create_host_path: false }
+      - type: bind
+        source: ${M20_NOS_KNOWN_HOSTS:?Set the GOS known_hosts path}
+        target: /run/m20-ssh/known_hosts
+        read_only: true
+        bind: { create_host_path: false }
+      - type: bind
+        source: ${M20_DATA_DIRECTORY:?Set the workbench data path}/route-maps
+        target: /app/.m20-route-maps
+        bind: { create_host_path: false }
+      - type: bind
+        source: ${M20_DATA_DIRECTORY}/local-maps
+        target: /app/local-maps
+        read_only: true
+        bind: { create_host_path: false }
+      - type: bind
+        source: ${M20_DATA_DIRECTORY}/pose-demo
+        target: /app/dist/pose-demo
+        read_only: true
+        bind: { create_host_path: false }

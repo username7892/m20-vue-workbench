@@ -10,7 +10,10 @@ import type { Route } from './types'
 const emit=defineEmits<{pick:[];saved:[string]}>()
 const store=inject(consoleKey)!,editor=inject(routeEditorKey)!,state=editor.state
 const point=computed(()=>state.draft?.points[state.selected])
-const locked=computed(()=>!!store.configurationBlock())
+const locked=computed(()=>!!store.configurationBlock()||state.binding)
+const { catalog, hasMap } = editor
+const props = defineProps<{ mapCatalogError?: string }>()
+const savedMap=computed(()=>store.routeMaps.data?.find(binding=>binding.routeId===state.draft?.id)?.mapKey??'')
 const issues=computed(()=>state.draft?routeIssues(state.draft):[])
 function choose(id:string){const route=store.routes.data?.find(route=>route.id===id);if(!route)return;if(state.dirty&&!window.confirm('放弃当前未保存的路线草稿？'))return;editor.load(route)}
 function create(){if(state.dirty&&!window.confirm('放弃未保存草稿并新建路线？'))return;editor.create()}
@@ -21,6 +24,7 @@ function angle(value:string){if(!point.value)return;point.value.yaw=value.trim()
 function task(value:string){if(!point.value)return;point.value.pointTask=['MULTI_PERSON_SPIN','PERSON_APPROACH'].includes(value)?{...taskDefaults(),action:value,light:'FRONT',flashMode:'COUNT',durationMs:value==='MULTI_PERSON_SPIN'?30000:3000,blinkCount:2,spinCircles:value==='MULTI_PERSON_SPIN'?3:1,standoffMeters:2,approachSpeed:1}:{...taskDefaults(),...point.value.pointTask,action:value};if(value!=='NONE')point.value.pointInfo=1;editor.changed()}
 function estimate(){if(!point.value||!state.draft||state.selected<1)return;const z=estimateStairZ(state.draft.points[state.selected-1]!,point.value);if(z!==null){point.value.z=Number(z.toFixed(3));editor.changed()}}
 function pick(){if(locked.value)return;state.adding=!state.adding;if(state.adding)emit('pick')}
+async function saveMap(){if(await editor.bindMap()&&state.draft)emit('saved',state.draft.id)}
 async function save(){const value=await editor.save();if(value)emit('saved',value.id)}
 async function removeRoute(){if(!state.draft||locked.value||!window.confirm('删除已保存路线“'+state.draft.name+'”？'))return;await editor.deleteRoute()}
 function convertTransit(){if(!state.draft||locked.value)return;const points=transitCandidates(state.draft);if(!points.length||!window.confirm('将 '+points.map(i=>'P'+(i+1)).join('、')+' 设为过渡点？只修改草稿，末点、已有任务及等待点保留。'))return;for(const i of points)setPointKind(state.draft.points[i]!,'TRANSIT');editor.changed()}
@@ -28,16 +32,24 @@ async function reread(){if(store.configuration.scope!=='routes'){state.error='�
 </script>
 <template>
   <section class="route-editor" aria-label="路线编辑器">
-    <label class="field">已保存路线<select data-testid="editor-route-select" :value="state.isNew?'':state.draft?.id||''" :disabled="store.busy" @change="choose(($event.target as HTMLSelectElement).value)"><option value="">选择路线</option><option v-for="route in store.routes.data" :key="route.id" :value="route.id">{{ route.name }} · v{{ route.version }}</option></select></label>
-    <div class="button-row"><button data-testid="editor-new" :disabled="store.busy" @click="create">新建路线</button><button :disabled="!state.draft||store.busy" @click="editor.copyAsNew">复制为新草稿</button></div>
+    <label class="field">已保存路线<select data-testid="editor-route-select" :value="state.isNew?'':state.draft?.id||''" :disabled="store.busy||state.binding" @change="choose(($event.target as HTMLSelectElement).value)"><option value="">选择路线</option><option v-for="route in store.routes.data" :key="route.id" :value="route.id">{{ route.name }} · {{ store.routeMaps.data?.find(binding=>binding.routeId===route.id)?.mapKey || '未设置所属地图' }}</option></select></label>
+    <div class="button-row"><button data-testid="editor-new" :disabled="store.busy||state.binding" @click="create">新建路线</button><button :disabled="!state.draft||store.busy||state.binding" @click="editor.copyAsNew">复制为新草稿</button></div>
     <p v-if="store.configurationBlock()" class="warning">{{ store.configurationBlock() }}</p>
     <p v-if="state.error||store.configuration.error" class="error-text" role="alert">{{ state.error||store.configuration.error }}</p><p v-if="state.message" role="status">{{ state.message }}</p>
     <button v-if="store.configuration.uncertain" @click="reread" :disabled="store.busy">读取服务器版本并核对</button>
     <template v-if="state.draft">
+      <label class="field">巡检地图<select v-model="state.mapKey" data-testid="editor-map" :disabled="locked||!catalog" @change="state.adding=false">
+        <option value="">选择巡检地图</option><option v-if="state.mapKey&&!hasMap" :value="state.mapKey" disabled>{{ state.mapKey }}（当前不可用）</option>
+        <option v-for="key in catalog?.maps" :key="key" :value="key">{{ key }}{{ key===catalog?.activeId?'（当前地图）':'' }}</option>
+      </select></label>
+      <p v-if="!catalog||!catalog.maps.length" class="muted">{{ props.mapCatalogError || (catalog ? '106 上暂无可用地图' : '正在读取 106 的地图目录…') }}</p>
+      <div class="button-row">
+        <button v-if="!state.isNew" type="button" :disabled="locked||!hasMap||state.mapKey===savedMap" @click="saveMap">保存所属地图</button>
+      </div>
       <fieldset :disabled="locked" class="editor-fieldset" @input="editor.changed">
         <label class="field">路线名称<input v-model="state.draft.name" data-testid="editor-name" maxlength="120"></label>
         <label class="field">识别策略<select v-model="state.draft.recognitionMode"><option value="OFF">关闭</option><option value="FACTORY">日间检测</option><option value="FACTORY_EDGE">边缘检测</option><option value="NIGHT">夜间微光</option><option value="FACTORY_HYBRID">日夜混合</option></select></label>
-        <div class="button-row"><button type="button" data-testid="editor-add-map" :aria-pressed="state.adding" @click="pick">{{ state.adding?'结束地图加点':'在地图点击加点' }}</button><button type="button" data-testid="editor-add" @click="editor.addPoint({x:point?.x??0,y:point?.y??0})">添加数值点</button></div>
+        <div class="button-row"><button type="button" data-testid="editor-add-map" :aria-pressed="state.adding" :disabled="!hasMap" @click="pick">{{ state.adding?'结束地图加点':'在地图点击加点' }}</button><button type="button" data-testid="editor-add" :disabled="!hasMap" @click="editor.addPoint({x:point?.x??0,y:point?.y??0})">添加数值点</button></div>
         <p class="hint">地图加点只编辑草稿，不发送运动指令。新点沿用前一点运动参数，但不复制到点动作。</p>
         <button type="button" :disabled="!transitCandidates(state.draft).length" @click="convertTransit">无动作中间点 → 过渡点</button><p class="hint">保留末点和实际任务。过渡点不等于连续路径，不通过放宽到达阈值跳点。</p>
         <ol class="editor-point-list"><li v-for="(p,index) in state.draft.points" :key="index"><button type="button" :aria-pressed="state.selected===index" @click="state.selected=index;ensurePoint()">P{{ index+1 }} · {{ pointKind(p)==='CHARGE'?'充电任务':p.pointInfo===0?'过渡点':p.pointInfo===3?'旧充电终点':'任务点' }} · {{ p.mode==='STAIR'?'楼梯':'平地' }}</button></li></ol>
@@ -63,7 +75,7 @@ async function reread(){if(store.configuration.scope!=='routes'){state.error='�
         </label>
       </fieldset>
       <ul v-if="issues.length" class="error-text"><li v-for="issue in issues" :key="issue">{{ issue }}</li></ul>
-      <div class="editor-save"><button class="primary" data-testid="editor-save" :disabled="locked||!!issues.length" @click="save">{{ state.isNew?'创建路线':'保存修改' }}{{ state.dirty?' · 未保存':'' }}</button><button class="danger" :disabled="locked||state.isNew" @click="removeRoute">删除路线</button></div>
+      <div class="editor-save"><button class="primary" data-testid="editor-save" :disabled="locked||!hasMap||!!issues.length" @click="save">{{ state.isNew?'创建路线':'保存修改' }}{{ state.dirty?' · 未保存':'' }}</button><button class="danger" :disabled="locked||state.isNew" @click="removeRoute">删除路线</button></div>
     </template>
   </section>
 </template>

@@ -10,10 +10,13 @@ const props = defineProps({
   people: Array,
   layers: Object,
   picking: Boolean,
+  spatialPose: Boolean,
   emphasizeRoute: Boolean,
   appearance: { type: String, default: 'dark' },
   cloudStyle: { type: String, default: 'current' },
   points: { type: Float32Array, default: undefined },
+  scanPoints: Float32Array,
+  scanPointSize: { type: Number, default: 4 },
   raster: { type: Uint8Array, default: undefined },
 })
 const emit = defineEmits(['pose-picked', 'cursor', 'count', 'following', 'top-view'])
@@ -40,7 +43,13 @@ function validPose(pose) {
 }
 
 function applyPose() {
-  viewer?.setPose(validPose(props.pose))
+  const pose = validPose(props.pose)
+  if (pose && props.spatialPose) {
+    const { z, roll, pitch } = props.pose
+    viewer?.setPose({ ...pose, z, roll, pitch })
+  } else {
+    viewer?.setPose(pose)
+  }
 }
 
 function applyDraftPose() {
@@ -66,6 +75,8 @@ onMounted(() => {
   viewer.setCloudStyle(props.cloudStyle)
   viewer.setLayers(props.layers)
   applyMap()
+  viewer.setScanPointSize(props.scanPointSize)
+  viewer.setScanPoints(props.scanPoints)
   applyRoute()
   applyPose()
   viewer.setPeople(props.people)
@@ -78,9 +89,11 @@ watch(() => [
   props.map, props.map?.width, props.map?.height, props.map?.originX, props.map?.originY,
   props.map?.originYaw, props.map?.seed, props.map?.widthCells, props.map?.heightCells, props.points, props.raster,
 ], applyMap)
+watch(() => props.scanPointSize, value => viewer?.setScanPointSize(value))
+watch(() => props.scanPoints, value => viewer?.setScanPoints(value))
 watch(() => [props.route, props.map?.route], applyRoute, { deep: true })
 watch(() => props.people, value => viewer?.setPeople(value))
-watch(() => [props.pose?.x, props.pose?.y, props.pose?.yaw], applyPose)
+watch(() => [props.pose, props.spatialPose], applyPose, { deep: true })
 watch(() => [props.draftPose, props.draftPose?.x, props.draftPose?.y, props.draftPose?.yaw], applyDraftPose)
 watch(() => props.layers, value => viewer?.setLayers(value), { deep: true })
 watch(() => props.picking, value => viewer?.setPicking(value))

@@ -1,21 +1,53 @@
 <script setup lang="ts">
-import { computed, inject, reactive, ref, useId, watch, onUnmounted } from 'vue'
+import { computed, inject, reactive, ref, shallowRef, useId, watch, onUnmounted } from 'vue'
 import { consoleKey } from './store'
 import { clientToMap, mapSignature, pixelToWorld, poseFromDrag, validMap, fullViewport,zoomViewport,panViewport,type MapViewport,type MapPoint } from './mapPose'
 import { worldToPixel } from './polling'
 import { legacyHref } from './legacy'
 import { routeEditorKey } from './routeEditor'
-import type { Point } from './types'
+import type { MapMetadata, Point } from './types'
+import { readMapGrid } from './readMapAssets'
+import { rasterCanvas } from '../workbench/map/rasterCanvas.js'
 
+const props=defineProps<{ routeMode: boolean }>()
 const store=inject(consoleKey)!
 const routeEditor=inject(routeEditorKey,null)
-const routePicking=computed(()=>!!routeEditor?.state.adding)
+const routePicking=computed(()=>props.routeMode&&!!routeEditor?.state.adding)
 const canvas=ref<SVGSVGElement>()
 const imageReady=ref(false),imageError=ref(''),editing=ref(false),hint=ref('')
 const form=reactive({x:'',y:'',z:'0',yaw:''})
 const markerId=useId()
-const selected=computed(()=>store.maps.data?.find(map=>map.selected))
-const map=computed(()=>validMap(store.map.data)?store.map.data:null)
+const routeMapKey=computed(()=>props.routeMode && routeEditor?.hasMap.value ? routeEditor.state.mapKey : '')
+const routeMap=shallowRef<{ metadata: MapMetadata; url: string } | null>(null)
+const routeMapError=ref('')
+watch(routeMapKey, async (key, _, onCleanup) => {
+  routeMap.value=null
+  routeMapError.value=''
+  if(!key)return
+  const controller=new AbortController()
+  onCleanup(()=>controller.abort())
+  try {
+    const {map: grid,raster}=await readMapGrid(key,controller.signal)
+    controller.signal.throwIfAborted()
+    const metadata={width:grid.widthCells,height:grid.heightCells,resolution:grid.resolution,originX:grid.originX,originY:grid.originY,originYaw:grid.originYaw}
+    if(!validMap(metadata))throw new Error('106 地图栅格坐标无效')
+    const canvas=rasterCanvas(metadata.width,metadata.height)
+    const context=canvas.getContext('2d')!
+    const image=context.createImageData(metadata.width,metadata.height)
+    for(let i=0;i<raster.length;i++){
+      const shade=raster[i]!
+      const offset=i*4
+      image.data[offset]=image.data[offset+1]=image.data[offset+2]=shade
+      image.data[offset+3]=255
+    }
+    context.putImageData(image,0,0)
+    routeMap.value={metadata,url:canvas.toDataURL('image/png')}
+  }catch(error){
+    if(!controller.signal.aborted)routeMapError.value=error instanceof Error?error.message:String(error)
+  }
+},{immediate:true})
+const selected=computed(()=>props.routeMode ? null : store.maps.data?.find(map=>map.selected))
+const map=computed(()=>props.routeMode ? routeMap.value?.metadata??null : validMap(store.map.data)?store.map.data:null)
 const viewport=ref<MapViewport>(map.value?fullViewport(map.value):{x:0,y:0,width:1,height:1})
 const panMode=ref(false),gestureActive=ref(false)
 const canvasSize=ref({width:600,height:400})
@@ -28,9 +60,9 @@ const markDrag=ref<{index:number;target:Point;draft:unknown;id:number;signature:
 // 点位拖拽松手后浏览器补发的 click 会再次选中该点，用一次标志把它吞掉
 const swipedMark=ref(false)
 const viewBox=computed(()=>`${viewport.value.x} ${viewport.value.y} ${viewport.value.width} ${viewport.value.height}`)
-const signature=computed(()=>mapSignature(map.value,selected.value?.id||''))
-const geometrySignature=computed(()=>JSON.stringify([selected.value?.id,map.value?.width,map.value?.height,map.value?.resolution,map.value?.originX,map.value?.originY,map.value?.originYaw]))
-const imageUrl=computed(()=>`/api/map/image?t=${encodeURIComponent(signature.value)}`)
+const signature=computed(()=>mapSignature(map.value,props.routeMode ? routeMapKey.value : selected.value?.id||''))
+const geometrySignature=computed(()=>JSON.stringify([props.routeMode ? routeMapKey.value : selected.value?.id,map.value?.width,map.value?.height,map.value?.resolution,map.value?.originX,map.value?.originY,map.value?.originYaw]))
+const imageUrl=computed(()=>props.routeMode ? routeMap.value?.url : `/api/map/image?t=${encodeURIComponent(signature.value)}`)
 const baseBlock=computed(()=>{
   const reason=store.relocateBlock();if(reason)return reason
   if(!imageReady.value)return imageError.value||'等待与元数据匹配的地图图像'
@@ -49,7 +81,8 @@ function reset() {drag=null;gesture=null;markDrag.value=null;gestureActive.value
 watch(signature,()=>{reset();imageReady.value=false;imageError.value=''}, {flush:'sync'})
 watch(geometrySignature,()=>{if(map.value)viewport.value=fullViewport(map.value)}, {flush:'sync'})
 watch(routePicking,value=>{if(value){editing.value=false;reset();panMode.value=false}})
-watch(()=>store.map.stale||store.maps.stale,stale=>{if(stale)reset()}, {flush:'sync'})
+watch(()=>props.routeMode,()=>{editing.value=false;panMode.value=false;reset()})
+watch(()=>!props.routeMode&&(store.map.stale||store.maps.stale),stale=>{if(stale)reset()}, {flush:'sync'})
 function loaded(event:Event) {
   const image=event.target as HTMLImageElement
   if(image.getAttribute('src')!==imageUrl.value)return
@@ -69,7 +102,7 @@ function down(event:PointerEvent) {
     return
   }
   if(routePicking.value){
-    if(!imageReady.value||store.map.stale||store.map.data?.stale||store.configurationBlock()||event.button!==0)return
+    if(!routeMap.value||!imageReady.value||store.configurationBlock()||event.button!==0)return
     if(point(event)){event.preventDefault();gesture={kind:'add',clientX:event.clientX,clientY:event.clientY,id:event.pointerId,signature:signature.value,view:{...viewport.value}};gestureActive.value=true;try{canvas.value?.setPointerCapture(event.pointerId)}catch{ /* Optional pointer capture. */ }}
     return
   }
@@ -116,7 +149,7 @@ function up(event:PointerEvent) {
   }
   if(gesture&&event.pointerId===gesture.id){
     const current=gesture;update(event);gesture=null;gestureActive.value=false
-    if(current.kind==='add'&&current.signature===signature.value&&Math.hypot(event.clientX-current.clientX,event.clientY-current.clientY)<8&&routePicking.value&&!store.configurationBlock()&&!store.map.stale&&!store.map.data?.stale){const picked=point(event),world=picked&&map.value?pixelToWorld(map.value,picked):null;if(world)routeEditor?.addPoint(world)}
+    if(current.kind==='add'&&current.signature===signature.value&&Math.hypot(event.clientX-current.clientX,event.clientY-current.clientY)<8&&routePicking.value&&routeMap.value&&imageReady.value&&!store.configurationBlock()){const picked=point(event),world=picked&&map.value?pixelToWorld(map.value,picked):null;if(world)routeEditor?.addPoint(world)}
     try{canvas.value?.releasePointerCapture(event.pointerId)}catch{ /* Optional pointer capture. */ }return
   }
   if(!drag||event.pointerId!==drag.id)return
@@ -148,10 +181,16 @@ function reported(){
   reset();editing.value=true;form.x=robot.x.toFixed(3);form.y=robot.y.toFixed(3);form.z=(robot.z??0).toFixed(3);form.yaw=(Math.atan2(Math.sin(robot.yaw),Math.cos(robot.yaw))*180/Math.PI).toFixed(3)
   hint.value='已填入上报位姿，仅辅助，不代表实际位置正确；请核对后确认'
 }
-const dockPreview=computed(()=>store.dockPreview&&selected.value?.active&&selected.value.id===store.dockPreview.mapKey&&!store.maps.stale&&!store.map.stale&&!store.map.data?.stale?store.dockPreview:null)
+const dockPreview=computed(()=>{
+  const dock=store.dockPreview
+  if(!dock)return null
+  if(props.routeMode)return routeMap.value&&routeMapKey.value===dock.mapKey&&routeEditor?.catalog.value?.activeId===dock.mapKey?dock:null
+  return selected.value?.active&&selected.value.id===dock.mapKey&&!store.maps.stale&&!store.map.stale&&!store.map.data?.stale?dock:null
+})
 const dockPixel=computed(()=>map.value&&dockPreview.value?worldToPixel(map.value,dockPreview.value.x,dockPreview.value.y):null)
 const chargingPixel=computed(()=>map.value&&dockPreview.value?worldToPixel(map.value,dockPreview.value.chargingX,dockPreview.value.chargingY):null)
 const effectivePoints=computed(()=>{
+  if(!props.routeMode||!routeMap.value)return []
   const points=routeEditor?.state.draft?.points||[],dock=dockPreview.value
   return points.map((p,index)=>index===points.length-1&&p.pointTask?.action==='CHARGE'&&dock&&p.mapId===dock.mapId?{...p,x:dock.x,y:dock.y,z:dock.z,yaw:dock.yaw}:p)
 })
@@ -164,7 +203,7 @@ function selectMark(index:number){
   if(swipedMark.value){swipedMark.value=false;return}
   if(!routePicking.value&&routeEditor)routeEditor.state.selected=index
 }
-function canDragMark(){return !!routeEditor?.state.draft&&!routePicking.value&&!editing.value&&!panMode.value&&imageReady.value&&!store.map.stale&&!store.map.data?.stale&&!store.maps.stale&&!store.configurationBlock()}
+function canDragMark(){return !!routeEditor?.state.draft&&!!routeMap.value&&props.routeMode&&!routePicking.value&&!panMode.value&&imageReady.value&&!store.configurationBlock()}
 function downMark(event:PointerEvent,index:number){
   if(!canDragMark()||event.button!==0||event.isPrimary===false)return
   const target=routeEditor!.state.draft!.points[index];if(!target)return
@@ -178,8 +217,8 @@ function downMark(event:PointerEvent,index:number){
 
 <template>
   <section class="map-workspace-panel" aria-label="主地图与重定位">
-    <header class="map-workspace-header"><div><strong>地图工作区</strong><small>{{ selected?.id || '未选择地图' }} · {{ selected?.active ? '机器人活动地图' : '仅预览 / 不可重定位' }}</small></div><button data-testid="pose-mode" :disabled="routePicking || !!baseBlock && !editing" :aria-pressed="editing" @click="changeMode">{{ editing ? '退出重定位' : '重定位' }}</button></header>
-    <p v-if="routePicking" class="map-block" role="status">路线加点模式：可在旧点上添加返程点；新点继承任务/过渡类型，不复制到点动作。退出加点后可拖动点位，保存后生效。</p><p v-else-if="baseBlock" class="map-block" role="status">{{ baseBlock }}</p>
+    <header class="map-workspace-header"><div><strong>{{ routeMode ? '巡检地图' : '地图工作区' }}</strong><small v-if="routeMode">{{ routeMapKey || '请选择巡检地图' }}</small><small v-else>{{ selected?.id || '未选择地图' }} · {{ selected?.active ? '机器人活动地图' : '仅预览 / 不可重定位' }}</small></div><button v-if="!routeMode" data-testid="pose-mode" :disabled="!!baseBlock && !editing" :aria-pressed="editing" @click="changeMode">{{ editing ? '退出重定位' : '重定位' }}</button></header>
+    <p v-if="routePicking && map" class="map-block" role="status">点击地图添加路线点位。退出加点后可拖动点位，保存后生效。</p><p v-else-if="!routeMode && baseBlock" class="map-block" role="status">{{ baseBlock }}</p>
     <div class="map-view-tools" aria-label="地图视图工具"><button data-testid="map-zoom-in" :disabled="gestureActive" @click="zoom(2)">＋ 放大</button><button data-testid="map-zoom-out" :disabled="gestureActive" @click="zoom(.5)">－ 缩小</button><button data-testid="map-reset" :disabled="gestureActive" @click="resetView">全图</button><button :aria-pressed="panMode" :disabled="gestureActive" @click="panMode=!panMode">{{ panMode?'退出平移':'平移地图' }}</button><small>{{ map ? (map.width/viewport.width).toFixed(1) : '1.0' }}× · 连线为点位顺序示意</small></div>
     <div class="pose-map-surface">
       <template v-if="map">
@@ -197,7 +236,7 @@ function downMark(event:PointerEvent,index:number){
           <g v-if="editing && draftPixel" class="pose-draft"><circle :cx="draftPixel.x" :cy="draftPixel.y" :r="Math.max(map.width/100,1)" fill="#ee8d12" stroke="#392207" :stroke-width="Math.max(map.width/500,.3)"/><line v-if="arrow" data-testid="pose-arrow" :x1="draftPixel.x" :y1="draftPixel.y" :x2="arrow.x" :y2="arrow.y" stroke="#ee8d12" :stroke-width="Math.max(map.width/250,.6)" :marker-end="`url(#${markerId})`"/></g>
         </svg>
       </template>
-      <p v-else class="empty">暂无有效地图，请检查地图服务</p>
+      <p v-else class="empty">{{ routeMode ? routeMapError || (routeMapKey ? '正在读取 106 栅格地图…' : '选择巡检地图后可预览和加点') : '暂无有效地图，请检查地图服务' }}</p>
     </div>
     <form v-if="editing" class="pose-form" @submit.prevent="submit">
       <div class="pose-fields"><label v-for="(label,key) in {x:'X / 米',y:'Y / 米',z:'Z / 米',yaw:'朝向 / °'}" :key="key">{{ label }}<input v-model="form[key]" :data-testid="`pose-${key}`" type="number" step="any" :min="key==='yaw'?-180:undefined" :max="key==='yaw'?180:undefined" :disabled="store.directOperation.pending" required></label></div>
@@ -206,6 +245,6 @@ function downMark(event:PointerEvent,index:number){
       <button type="button" :disabled="!!baseBlock||store.robot.stale" @click="reported">填入上报位姿（仅辅助）</button>
       <details><summary>定位诊断与实际提交参数</summary><p class="hint">{{ selected?.id }} · X {{ form.x }} / Y {{ form.y }} / Z {{ form.z }} 米 · 朝向 {{ form.yaw }}° / {{ pose?.yaw ?? '—' }} rad</p><p class="hint">{{ store.directOperation.error||store.directOperation.message||'与内部工具共用 RELOCATE 接口。设备0x0001需核对地图与实际位姿，不自动重试。' }}</p></details>
     </form>
-    <footer v-else class="map-workspace-footer">按“重定位”进入位姿设置 · <a :href="legacyHref('/internal.html')" target="_blank" rel="noopener">地图选择与内部工具 ↗</a></footer>
+    <footer v-else-if="!routeMode" class="map-workspace-footer">按“重定位”进入位姿设置 · <a :href="legacyHref('/internal.html')" target="_blank" rel="noopener">地图选择与内部工具 ↗</a></footer>
   </section>
 </template>

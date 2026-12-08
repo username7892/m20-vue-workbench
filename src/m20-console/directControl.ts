@@ -1,4 +1,4 @@
-import { reactive } from 'vue'
+import { reactive, shallowRef, watch } from 'vue'
 import { HttpError, request, requestId } from './api'
 import { mapSignature, validMap, type RelocationPose } from './mapPose'
 import { worldToPixel, type Resource } from './polling'
@@ -13,10 +13,32 @@ interface Context {
 const key='m20-v2-direct-pending'
 export function createDirectControl(context:Context,disposed:()=>boolean) {
   const operation=reactive({pending:false,uncertain:false,error:'',message:''})
+  const relocationNotice=shallowRef<{mapId?:string; after:number; legacy?:boolean} | null>(null)
   try {
-    if(sessionStorage.getItem(key)) {operation.uncertain=true;operation.error='上次直接控制结果未确认，请现场核对后人工解除等待。'}
+    const saved=sessionStorage.getItem(key)
+    if(saved) {operation.uncertain=true;operation.error='上次直接控制结果未确认，请现场核对后人工解除等待。'}
+    if(saved==='重定位')relocationNotice.value={after:Date.now(),legacy:true}
   } catch { operation.uncertain=true;operation.error='无法读取控制记录，请启用会话存储并核对现场状态。' }
   const fresh=(resource:{stale:boolean;error:string;loading:boolean;updatedAt:number})=>!resource.stale&&!resource.error&&!resource.loading&&Date.now()-resource.updatedAt<15000
+  watch([relocationNotice,()=>operation.pending,()=>context.robot.updatedAt,()=>context.maps.updatedAt],()=>{
+    const notice=relocationNotice.value
+    const robot=context.robot.data
+    if(!notice||disposed()||operation.pending||context.busy||!fresh(context.robot)||!fresh(context.maps)
+      ||context.robot.updatedAt<=notice.after||context.maps.updatedAt<=notice.after
+      ||!robot?.reachable||robot.stale||!robot.localizationReady)return
+    const active=context.maps.data?.filter(map=>map.active) ?? []
+    if(active.length!==1||(notice.mapId&&active[0]!.id!==notice.mapId))return
+    if(notice.legacy) {
+      try {
+        const saved=sessionStorage.getItem(key)
+        if(saved&&saved!=='重定位')return
+        if(saved)sessionStorage.removeItem(key)
+      }catch {return}
+      operation.uncertain=false
+    }
+    operation.error=''
+    relocationNotice.value=null
+  })
   function block(ignoreUncertain=false,allowMapping=false) {
     if(disposed())return '控制台已关闭'
     if(context.busy||operation.pending)return '正在等待控制请求结果'
@@ -24,27 +46,33 @@ export function createDirectControl(context:Context,disposed:()=>boolean) {
     if(context.configuration?.uncertain)return '上次配置保存结果未知，请核对'
     if(context.schedule?.data?.enabled||context.schedule?.data?.state==='STARTING')return '请先停用周期巡检'
     if(!allowMapping&&context.mapSession?.data?.mapping)return '建图中，请先停止并保存地图'
-    if(context.pendingLaunch||context.settingsOperation.pending||context.settingsOperation.uncertain)return '任务或设置请求尚未确认'
+    if(context.pendingLaunch)return '上次启动请求结果待核对'
+    if(context.settingsOperation.pending)return '设置请求正在处理'
+    if(context.settingsOperation.uncertain)return '上次设置结果待核对'
     if(!fresh(context.health)||context.health.data?.status!=='UP'||!context.health.data.controlEnabled)return '服务未就绪或控制开关未开启'
     if(!fresh(context.robot)||!context.robot.data?.reachable||context.robot.data.stale)return '机器人状态不可用或已陈旧'
     if(!fresh(context.task))return '任务状态尚未确认'
     if(context.task.data&&!['SUCCEEDED','FAILED','CANCELED'].includes(context.task.data.status))return '存在活动任务，请先结束任务'
     return ''
   }
-  function relocateBlock(pose?:RelocationPose) {
+  function relocateBlock(pose?:RelocationPose, activeMap?:MapMetadata) {
     const reason=block();if(reason)return reason
-    if(!fresh(context.maps)||!fresh(context.map)||!validMap(context.map.data)||context.map.data.stale)return '地图或元数据不可用、已陈旧'
-    const selected=context.maps.data?.filter(map=>map.selected)||[]
-    if(selected.length!==1||!selected[0]!.active)return '请预览机器人当前活动地图'
+    const map=activeMap ?? context.map.data
+    if(!fresh(context.maps)||(!activeMap&&!fresh(context.map))||!validMap(map)||map.stale)return '地图或元数据不可用、已陈旧'
+    if(activeMap&&(!context.mapSession||!fresh(context.mapSession)))return '地图操作状态未知，请刷新'
+    const selected=context.maps.data?.filter(item=>activeMap?item.active:item.selected)||[]
+    if(selected.length!==1||!selected[0]!.active)return activeMap?'GOS 尚未确认机器人活动地图':'请预览机器人当前活动地图'
     if(pose) {
-      if(pose.mapId!==selected[0]!.id||pose.mapKey!==mapSignature(context.map.data,selected[0]!.id))return '地图已变化，请重新选择位姿'
-      if(![pose.x,pose.y,pose.z,pose.yaw].every(Number.isFinite)||Math.abs(pose.yaw)>Math.PI||!worldToPixel(context.map.data,pose.x,pose.y))return '位姿无效、超出地图或朝向范围'
+      if(pose.mapId!==selected[0]!.id||pose.mapKey!==mapSignature(map,selected[0]!.id))return '地图已变化，请重新选择位姿'
+      if(![pose.x,pose.y,pose.z,pose.yaw].every(Number.isFinite)||Math.abs(pose.yaw)>Math.PI||!worldToPixel(map,pose.x,pose.y))return '位姿无效、超出地图或朝向范围'
     }
     return ''
   }
-  async function dispatch(path:string,body:unknown,label:string,relocation=false) {
+  async function dispatch(path:string,body:unknown,label:string,relocationMapId?:string) {
+    const relocation=Boolean(relocationMapId)
+    relocationNotice.value=null
     operation.error='';operation.message=''
-    try {sessionStorage.setItem(key,label)}catch {operation.error='无法保存控制记录，已阻止下发';return}
+    try {sessionStorage.setItem(key,relocation ? `RELOCATE:${relocationMapId}` : label)}catch {operation.error='无法保存控制记录，已阻止下发';return}
     operation.pending=true;context.busy=true
     try {
       const response=await request<{accepted:boolean;operation?:string;mapping?:boolean;rawErrorCode?:string;message?:string}>(path,{
@@ -52,16 +80,25 @@ export function createDirectControl(context:Context,disposed:()=>boolean) {
       },path==='/api/internal/operations'&&!relocation?130000:12000)
       if(response?.accepted===false) {
         operation.error=`请求被拒绝：${response.rawErrorCode||response.message||'未提供原因'}`
+        if(relocationMapId)relocationNotice.value={mapId:relocationMapId,after:Date.now()}
       } else {
         if(response?.accepted!==true||(path==='/api/internal/operations'&&typeof response.mapping!=='boolean')||(relocation&&(response.operation!=='RELOCATE'||response.mapping!==false)))throw new Error('控制响应不完整，结果未知')
-        if(typeof response.mapping==='boolean')context.mapSession?.accept({mapping:response.mapping})
+        if(typeof response.mapping==='boolean'){
+          context.mapSession?.invalidate()
+          context.mapSession?.accept({mapping:response.mapping})
+        }
         operation.message=relocation?'定位初始化请求已接受，请观察定位反馈；不代表定位成功。':`${label}请求已接受，请观察设备实际反馈。`
       }
       sessionStorage.removeItem(key)
+      return response?.accepted===true
     } catch(error) {
-      operation.uncertain=!(error instanceof HttpError)||error.status>=500||error.status===408
+      // The gateway uses 502 for both a confirmed robot rejection and a transport failure.
+      const rejected=Boolean(relocationMapId&&error instanceof HttpError&&error.status===502
+        && /^HTTP 502：\s*重定位被拒绝[：:]/.test(error.message))
+      operation.uncertain=!rejected&&(!(error instanceof HttpError)||error.status>=500||error.status===408)
       operation.error=`${error instanceof Error?error.message:String(error)}${operation.uncertain?'。结果未确认，不自动重试，请现场核对。':''}`
       if(!operation.uncertain) {try{sessionStorage.removeItem(key)}catch{operation.uncertain=true}}
+      if(rejected&&!operation.uncertain)relocationNotice.value={mapId:relocationMapId,after:Date.now()}
     } finally {operation.pending=false;context.busy=false}
   }
   return {
@@ -82,13 +119,14 @@ export function createDirectControl(context:Context,disposed:()=>boolean) {
       if(!['START','SAVE','SWITCH','RENAME','DELETE'].includes(op))return
       const reason=this.mapOperationBlock(op,id);if(reason){operation.error=reason;return}
       if(op==='RENAME'&&(!name||!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(name))){operation.error='地图名称仅用字母数字、点、下划线或短横线';return}
-      await dispatch('/api/internal/operations',{operation:op,...(id?{mapId:id}:{}),...(name?{name}:{})},'地图操作')
+      const accepted = await dispatch('/api/internal/operations',{operation:op,...(id?{mapId:id}:{}),...(name?{name}:{})},'地图操作')
       await context.refresh?.()
+      return accepted === true
     },
-    async relocate(pose:RelocationPose,confirmed:boolean) {
+    async relocate(pose:RelocationPose,confirmed:boolean,activeMap?:MapMetadata) {
       if(!confirmed)return
-      const reason=relocateBlock(pose);if(reason){if(!operation.pending)operation.error=reason;return}
-      return dispatch('/api/internal/operations',{operation:'RELOCATE',mapId:pose.mapId,x:pose.x,y:pose.y,z:pose.z,yaw:pose.yaw},'重定位',true)
+      const reason=relocateBlock(pose,activeMap);if(reason){if(!operation.pending)operation.error=reason;return}
+      return dispatch('/api/internal/operations',{operation:'RELOCATE',mapId:pose.mapId,x:pose.x,y:pose.y,z:pose.z,yaw:pose.yaw},'重定位',pose.mapId)
     },
     async directAction(action:'STAND_UP'|'LIE_DOWN',confirmed:boolean) {
       if(!confirmed||!['STAND_UP','LIE_DOWN'].includes(action))return
@@ -99,7 +137,8 @@ export function createDirectControl(context:Context,disposed:()=>boolean) {
     releaseDirect(confirmed:boolean) {
       if(!confirmed||!operation.uncertain||block(true,true))return false
       try{sessionStorage.removeItem(key)}catch{operation.error='无法清除控制记录，继续保留等待';return false}
-      operation.uncertain=false;operation.message='已人工核对并解除等待，不等于原请求执行成功。'
+      relocationNotice.value=null
+      operation.error='';operation.uncertain=false;operation.message='已人工核对并解除等待，不等于原请求执行成功。'
       return true
     },
   }

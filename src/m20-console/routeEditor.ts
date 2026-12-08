@@ -1,16 +1,18 @@
-import { reactive,type InjectionKey } from 'vue'
+import { computed,reactive,type InjectionKey,type Ref } from 'vue'
 import { request,requestId } from './api'
 import type { createConsoleStore } from './store'
 import type { Route,Point } from './types'
 import { copyRoute,pointDefaults,routeIssues,estimateStairZ,taskDefaults } from './routeModel'
-export function createRouteEditor(store:ReturnType<typeof createConsoleStore>) {
-  const state=reactive({draft:null as Route|null,selected:0,dirty:false,isNew:false,adding:false,error:'',message:''})
-  function load(route:Route){state.draft=copyRoute(route);state.selected=0;state.dirty=false;state.isNew=false;state.adding=false;state.error='';state.message=''}
-  function create(){state.draft={id:'route-'+requestId(),name:'新巡检路线',version:1,points:[],returnToDock:null,recognitionMode:'OFF'};state.selected=0;state.dirty=true;state.isNew=true;state.adding=false;state.error='';state.message='新草稿未保存'}
+import type { WorkbenchMapCatalog } from '../workbench/useWorkbenchMapCatalog'
+export function createRouteEditor(store:ReturnType<typeof createConsoleStore>,catalog:Ref<WorkbenchMapCatalog | null>) {
+  const state=reactive({draft:null as Route|null,mapKey:'',selected:0,dirty:false,isNew:false,adding:false,binding:false,error:'',message:''})
+  const hasMap=computed(()=>!!catalog.value?.maps.includes(state.mapKey))
+  function load(route:Route){state.draft=copyRoute(route);state.mapKey=store.routeMaps.data?.find(item=>item.routeId===route.id)?.mapKey??'';state.selected=0;state.dirty=false;state.isNew=false;state.adding=false;state.error='';state.message=''}
+  function create(){state.draft={id:'route-'+requestId(),name:'新巡检路线',version:1,points:[],returnToDock:null,recognitionMode:'OFF'};state.mapKey=catalog.value?.activeId??'';state.selected=0;state.dirty=true;state.isNew=true;state.adding=false;state.error='';state.message='新草稿未保存'}
   function changed(){state.dirty=true;state.message=''}
   function copyAsNew(){if(!state.draft)return;state.draft=copyRoute(state.draft);state.draft.id='route-'+requestId();state.draft.name+=' · 副本';state.draft.version=1;state.isNew=true;changed()}
   function addPoint(world:{x:number;y:number}) {
-    if(!state.draft)return
+    if(!state.draft||!hasMap.value)return
     const previous=state.draft.points[state.draft.points.length-1]
     const point:Point={...pointDefaults(state.draft.points.length),...(previous?{mapId:previous.mapId,mode:previous.mode,gait:previous.gait,speed:previous.speed,manner:previous.manner,navigationMode:previous.navigationMode,obstacleMode:previous.obstacleMode,stairAngleDeg:previous.stairAngleDeg,stairDirection:previous.stairDirection,stairRiseM:previous.stairRiseM,z:previous.z}:{}),x:Number(world.x.toFixed(3)),y:Number(world.y.toFixed(3)),pointTask:taskDefaults()}
     if(previous&&point.mode==='STAIR')point.z=Number(estimateStairZ(previous,point)?.toFixed(3)??previous.z??0)
@@ -20,25 +22,48 @@ export function createRouteEditor(store:ReturnType<typeof createConsoleStore>) {
   function remove(){if(!state.draft)return;state.draft.points.splice(state.selected,1);state.selected=Math.max(0,state.selected-1);changed()}
   function move(direction:number){if(!state.draft)return;const next=state.selected+direction;if(next<0||next>=state.draft.points.length)return;const [point]=state.draft.points.splice(state.selected,1);state.draft.points.splice(next,0,point!);state.selected=next;changed()}
   async function save() {
-    if(!state.draft)return null
+    if(!state.draft||state.binding)return null
+    const key=state.mapKey
+    if(!hasMap.value){state.error='请选择 106 上可用的巡检地图';return null}
     const issues=routeIssues(state.draft);if(issues.length){state.error=issues.join('；');return null}
     const body=copyRoute(state.draft);body.points=body.points.map((point,sequence)=>({...point,sequence}))
+    const isNew=state.isNew
     state.error=''
     const result=await store.writeConfiguration(async()=>{
-      const value=await request<Route>(state.isNew?'/api/routes':'/api/routes/'+encodeURIComponent(body.id),{method:state.isNew?'POST':'PUT',body:JSON.stringify(body)})
+      const value=await request<Route>(isNew?'/api/routes':'/api/routes/'+encodeURIComponent(body.id),{method:isNew?'POST':'PUT',body:JSON.stringify(body)})
       if(!value||value.id!==body.id||!Array.isArray(value.points)||!Number.isInteger(value.version))throw new Error('路线保存响应不完整，请核对服务器版本')
       return value
     })
     if(!result.ok)return null
-    load(result.value);state.message='已保存，全部点位参数来自服务器读回'
+    load(result.value);state.mapKey=key
+    store.routes.invalidate()
     store.routes.accept([...(store.routes.data||[]).filter(route=>route.id!==result.value.id),result.value])
-    return result.value
+    const bound=await bindMap()
+    if(!bound&&state.error)state.error=`路线已在 GOS 保存，${state.error}，可重试「保存所属地图」`
+    return bound ? result.value : null
+  }
+  async function bindMap() {
+    const draft=state.draft
+    const mapKey=state.mapKey
+    if(!draft||state.isNew||state.binding)return false
+    const reason=store.configurationBlock()
+    if(reason||!hasMap.value){state.error=reason||'106 地图暂不可用';return false}
+    state.binding=true;state.error='';state.message=''
+    try {
+      await store.bindRouteMap(draft,mapKey)
+      state.message='已保存路线所属地图'
+      return true
+    } catch(error) {
+      state.error=error instanceof Error?error.message:String(error)
+      return false
+    } finally {state.binding=false}
   }
   async function deleteRoute(){
     const draft=state.draft;if(!draft||state.isNew)return
     const result=await store.writeConfiguration(()=>request('/api/routes/'+encodeURIComponent(draft.id),{method:'DELETE'}))
-    if(result.ok){store.routes.accept((store.routes.data||[]).filter(route=>route.id!==draft.id));state.draft=null;state.dirty=false;state.adding=false;state.message='路线已删除'}
+    if(result.ok){store.routes.invalidate();store.routes.accept((store.routes.data||[]).filter(route=>route.id!==draft.id));state.draft=null;state.dirty=false;state.adding=false;state.message='路线已删除'}
+    return result.ok
   }
-  return {state,load,create,changed,copyAsNew,addPoint,remove,move,save,deleteRoute}
+  return {state,catalog,hasMap,load,create,changed,copyAsNew,addPoint,remove,move,save,bindMap,deleteRoute}
 }
 export const routeEditorKey:InjectionKey<ReturnType<typeof createRouteEditor>>=Symbol('route-editor')

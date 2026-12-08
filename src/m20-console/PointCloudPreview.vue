@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { onBeforeUnmount, ref, watch } from 'vue'
+import { HttpError } from './api'
 import type { createPointCloudView } from './pointCloudView'
+import { readMapPointCloud } from './readMapAssets'
 
 const props = defineProps<{ mapId?: string }>()
 const panel = ref<HTMLElement>()
@@ -29,21 +31,22 @@ watch([() => props.mapId, reload], async ([mapId], _, onCleanup) => {
   try {
     const response = await fetch(`/api/map/point-cloud/${encodeURIComponent(mapId)}`, { signal })
     if (signal.aborted) return
-    if (response.status === 204) {
-      message.value = '此地图暂无已处理的点云'
-      return
-    }
-    if (!response.ok) throw new Error(`HTTP ${response.status}`)
-    const payload = await response.arrayBuffer()
-    if (!payload.byteLength || payload.byteLength % 12 !== 0 || payload.byteLength > 3_600_000) {
-      throw new Error('Invalid XYZ data length')
-    }
-    const bytes = new DataView(payload)
-    const xyz = new Float32Array(payload.byteLength / 4)
-    for (let index = 0; index < xyz.length; index++) {
-      const value = bytes.getFloat32(index * 4, true)
-      if (!Number.isFinite(value)) throw new Error('Invalid XYZ coordinate')
-      xyz[index] = value
+    let xyz: Float32Array
+    if (response.status === 204 || response.status === 404) {
+      xyz = (await readMapPointCloud(mapId, signal)).points
+    } else {
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      const payload = await response.arrayBuffer()
+      if (!payload.byteLength || payload.byteLength % 12 !== 0 || payload.byteLength > 3_600_000) {
+        throw new Error('Invalid XYZ data length')
+      }
+      const bytes = new DataView(payload)
+      xyz = new Float32Array(payload.byteLength / 4)
+      for (let index = 0; index < xyz.length; index++) {
+        const value = bytes.getFloat32(index * 4, true)
+        if (!Number.isFinite(value)) throw new Error('Invalid XYZ coordinate')
+        xyz[index] = value
+      }
     }
     const renderer = await import('./pointCloudView')
     if (signal.aborted || !viewport.value) return
@@ -57,8 +60,8 @@ watch([() => props.mapId, reload], async ([mapId], _, onCleanup) => {
     gridStep.value = view.gridStep
     count.value = xyz.length / 3
     message.value = ''
-  } catch {
-    if (!signal.aborted) message.value = '点云加载失败，请刷新重试'
+  } catch (error) {
+    if (!signal.aborted) message.value = error instanceof HttpError && error.status === 404 ? '此地图暂无点云' : '点云加载失败，请刷新重试'
   }
 }, { immediate: true, flush: 'post' })
 

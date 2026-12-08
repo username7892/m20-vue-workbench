@@ -1,10 +1,8 @@
 <script setup lang="ts">
 import { computed, inject, onUnmounted, reactive, ref, watch } from 'vue'
-import { HttpError, request } from './api'
+import { HttpError } from './api'
 import { consoleKey } from './store'
-
-interface Dock {x:number;y:number;z:number;yaw:number;mapId:number}
-interface Calibration {mapId:number;dock:Dock;version:number;updatedAt:string}
+import { getDockCalibration, saveDockCalibration, type DockCalibration as Calibration, type DockPose as Dock } from './dockCalibration'
 const props=defineProps<{mapId:number}>()
 const store=inject(consoleKey)!
 const readDTO=ref<Calibration|null>(null),readState=ref<'loading'|'ready'|'missing'|'error'>('loading')
@@ -12,16 +10,6 @@ const reading=ref(false),saving=ref(false),readError=ref(''),hint=ref(''),confli
 const form=reactive<Record<'x'|'y'|'z'|'yaw',string|number>>({x:'',y:'',z:'',yaw:''})
 let generation=0,disposed=false,readController:AbortController|undefined
 const validId=computed(()=>Number.isSafeInteger(props.mapId)&&props.mapId>=0)
-function parse(value:unknown,id:number):Calibration {
-  if(!value||typeof value!=='object'||Array.isArray(value))throw new Error('桩位响应不完整，请重新读取核实')
-  const v=value as Record<string,unknown>,dock=v.dock
-  if(!dock||typeof dock!=='object'||Array.isArray(dock))throw new Error('桩位坐标响应不完整')
-  const p=dock as Record<string,unknown>
-  if(v.mapId!==id||p.mapId!==id||!['x','y','z','yaw'].every(key=>typeof p[key]==='number'&&Number.isFinite(p[key]))
-    ||Math.abs(p.yaw as number)>Math.PI||typeof v.version!=='number'||!Number.isSafeInteger(v.version)||v.version<0
-    ||typeof v.updatedAt!=='string'||!Number.isFinite(Date.parse(v.updatedAt)))throw new Error('桩位响应字段、地图或版本无效，请重新读取核实')
-  return {mapId:id,dock:{mapId:id,x:p.x as number,y:p.y as number,z:p.z as number,yaw:p.yaw as number},version:v.version,updatedAt:v.updatedAt}
-}
 function fillDTO(value:Calibration|null) {
   if(value){form.x=value.dock.x;form.y=value.dock.y;form.z=value.dock.z;form.yaw=value.dock.yaw*180/Math.PI}
   else{form.x='';form.y='';form.z='';form.yaw=''}
@@ -38,11 +26,7 @@ async function load(changed=false) {
   const controller=readController=new AbortController()
   const timer=setTimeout(()=>controller.abort(),12000)
   try{
-    // Keep 204 distinct from a malformed 200/null: only an authoritative 204
-    // authorizes creating version 0. A failed read never means uncalibrated.
-    const response=await fetch(`/api/dock-calibrations/${id}`,{method:'GET',cache:'no-store',headers:{Accept:'application/json'},signal:controller.signal})
-    if(!response.ok)throw new Error(`HTTP ${response.status}：桩位读取失败，请重新读取`)
-    const value=response.status===204?null:parse(await response.json(),id)
+    const value=await getDockCalibration(id,controller.signal)
     if(disposed||seq!==generation||props.mapId!==id)return
     readDTO.value=value;fillDTO(value);readState.value=value?'ready':'missing'
   }catch(error){
@@ -90,7 +74,7 @@ async function save() {
   let rejectedConflict=false
   try{
     const result=await store.writeConfiguration(async()=>{
-      try{return parse(await request(`/api/dock-calibrations/${id}`,{method:'PUT',body:JSON.stringify({dock:value,version})}),id)}
+      try{return await saveDockCalibration(value,version)}
       catch(error){rejectedConflict=error instanceof HttpError&&error.status===409;throw error}
     },false,`dock:${id}`)
     if(disposed||id!==props.mapId||seq!==generation)return

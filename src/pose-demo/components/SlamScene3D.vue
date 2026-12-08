@@ -169,6 +169,7 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, useId, watch } from 'vue'
 import * as THREE from 'three'
+import { createRobotDogModel } from '../../workbench/map/robotDogModel.js'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { pointCloudColorStops } from '../../workbench/map/mapAppearance.js'
 import { useAppearance } from '../composables/useAppearance.js'
@@ -446,69 +447,6 @@ function heightColorRGB(z) {
   return [0.98, 0.75 - k * 0.32, 0.15 + k * 0.35]
 }
 
-function createRobotModel() {
-  const group = new THREE.Group()
-
-  const bodyMat = new THREE.MeshStandardMaterial({
-    color: 0x1e293b,
-    metalness: 0.45,
-    roughness: 0.35
-  })
-  const accentMat = new THREE.MeshStandardMaterial({
-    color: usesMapPose.value ? 0xffa45c : 0x22d3ee,
-    emissive: usesMapPose.value ? 0xb84910 : 0x0891b2,
-    emissiveIntensity: 0.45,
-    metalness: 0.3,
-    roughness: 0.3
-  })
-  const legMat = new THREE.MeshStandardMaterial({
-    color: 0x475569,
-    metalness: 0.4,
-    roughness: 0.5
-  })
-
-  // Torso
-  const torso = new THREE.Mesh(new THREE.BoxGeometry(0.56, 0.24, 0.14), bodyMat)
-  torso.position.z = 0.28
-  group.add(torso)
-
-  // Top accent plate
-  const topPlate = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.18, 0.02), accentMat)
-  topPlate.position.set(0, 0, 0.36)
-  group.add(topPlate)
-
-  // Head / front sensor
-  const head = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.16, 0.11), accentMat)
-  head.position.set(0.30, 0, 0.30)
-  group.add(head)
-
-  // Top LiDAR puck
-  const lidar = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.055, 0.06, 18), accentMat)
-  lidar.rotation.x = Math.PI / 2
-  lidar.position.set(0.15, 0, 0.40)
-  group.add(lidar)
-
-  // 4 legs
-  const legOffsets = [
-    [0.20, 0.13],
-    [0.20, -0.13],
-    [-0.20, 0.13],
-    [-0.20, -0.13]
-  ]
-  for (const [lx, ly] of legOffsets) {
-    const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.02, 0.26, 8), legMat)
-    leg.rotation.x = Math.PI / 2
-    leg.position.set(lx, ly, 0.14)
-    group.add(leg)
-  }
-
-  const localAxes = new THREE.AxesHelper(0.55)
-  localAxes.position.z = 0.02
-  group.add(localAxes)
-
-  return group
-}
-
 function createRobotBeacon(height) {
   const canvas = document.createElement('canvas')
   canvas.width = 64
@@ -750,7 +688,7 @@ function initThree() {
   scene.add(scanPoints)
 
   // Robot 3D model
-  robotGroup = createRobotModel()
+  robotGroup = createRobotDogModel({ axes: true, ...(usesMapPose.value ? {} : { accent: 0x22d3ee, emissive: 0x0891b2 }) })
   robotGroup.add(createRobotBeacon(viewportHeight))
   robotGroup.visible = false
   scene.add(robotGroup)

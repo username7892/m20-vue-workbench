@@ -7,6 +7,7 @@ const props = defineProps({
   routes: { type: Array, default: () => [] },
   routeId: { type: String, default: '' },
   connected: Boolean,
+  liveMode: Boolean,
   picking: Boolean,
   candidate: { type: Object, default: null },
   localized: Boolean,
@@ -17,11 +18,19 @@ const props = defineProps({
   poseMapReady: Boolean,
   keyboardEnabled: Boolean,
   emergency: Boolean,
+  relocationStatus: Object,
+  relocationBlock: String,
+  routeStatus: String,
+  patrol: Object,
+  patrolBlock: String,
+  mappingControls: Object,
 })
 
 const emit = defineEmits([
   'map-change', 'route-change', 'configure-routes', 'pick-pose', 'confirm-pose', 'start-route', 'stop-route',
-  'start-map', 'save-map', 'move', 'release',
+  'start-map', 'save-map', 'move', 'release', 'live-destination', 'retry-patrol', 'patrol-control', 'set-dock-approach',
+  'apply-saved-map', 'release-map-operation', 'refresh-map-status',
+  'review-pending-launch', 'dismiss-pending-launch',
 ])
 
 const deckId = useId()
@@ -58,6 +67,9 @@ const canStartRoute = computed(() => props.connected && props.localized && Boole
   && !workLocked.value && !props.picking && !props.emergency && !props.navigationDisabled && !props.archivePreview)
 const canStartMapping = computed(() => props.connected && !props.emergency && !workLocked.value && !props.archivePreview)
 const canSaveMapping = computed(() => props.connected && props.mapping && Boolean(mapName.value.trim()))
+const liveMappingBlock = computed(() => props.mappingControls
+  ? props.mapping ? props.mappingControls.stopBlock : props.mappingControls.startBlock
+  : '正在读取地图操作状态')
 const canMove = computed(() => props.connected && props.localized && !workLocked.value && !props.picking && !props.emergency && !props.archivePreview)
 const canUseWasd = computed(() => props.keyboardEnabled && tab.value === 'manual' && canMove.value)
 const format = (value) => value.toFixed(2)
@@ -197,6 +209,7 @@ watch(canUseWasd, (enabled) => { if (!enabled && hold.value?.source === 'wasd') 
 watch(() => props.mapping, (mapping) => { if (!mapping) mapName.value = '' })
 
 onMounted(() => {
+  if (props.liveMode) return
   window.addEventListener('blur', endMotion)
   window.addEventListener('pointerup', onPointerEnd)
   window.addEventListener('pointercancel', onPointerEnd)
@@ -207,6 +220,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  if (props.liveMode) return
   endMotion()
   window.removeEventListener('blur', endMotion)
   window.removeEventListener('pointerup', onPointerEnd)
@@ -235,10 +249,105 @@ onBeforeUnmount(() => {
       </button>
     </div>
 
+    <template v-if="liveMode">
+      <div v-show="tab === 'navigation'" :id="`${deckId}-navigation`" class="deck-body" role="tabpanel"
+        :aria-labelledby="`${deckId}-navigation-tab`">
+        <div class="deck-fields">
+          <slot name="current-map" />
+          <section class="deck-block" aria-label="重定位">
+            <div class="block-head"><h3>重定位</h3><span class="deck-status" :class="{ 'is-ready': localized && !picking }">
+              {{ picking ? '地图点选中' : localized ? '已定位' : '待定位' }}
+            </span></div>
+            <dl v-if="validCandidate" class="pose-grid">
+              <div><dt>X（m）</dt><dd>{{ format(candidate.x) }}</dd></div>
+              <div><dt>Y（m）</dt><dd>{{ format(candidate.y) }}</dd></div>
+              <div><dt>朝向（°）</dt><dd>{{ format(candidate.yaw * 180 / Math.PI) }}</dd></div>
+            </dl>
+            <div class="deck-pair">
+              <button type="button" class="deck-btn" :aria-pressed="picking" :disabled="(!poseMapReady && !picking) || relocationStatus?.pending"
+                @click="emit('pick-pose')">{{ picking ? '退出点选' : '地图点选' }}</button>
+              <button type="button" class="deck-btn" :disabled="!picking || !validCandidate || !!relocationBlock || relocationStatus?.pending"
+                @click="emit('confirm-pose')">确认重定位</button>
+            </div>
+            <p v-if="relocationStatus?.pending" class="deck-hint" role="status">正在提交重定位…</p>
+            <p v-else-if="relocationStatus?.error" class="deck-hint" role="alert">{{ relocationStatus.error }}</p>
+            <p v-else-if="relocationBlock" class="deck-hint" role="status">{{ relocationBlock }}</p>
+            <p v-else-if="relocationStatus?.message" class="deck-hint" role="status">{{ relocationStatus.message }}</p>
+          </section>
+          <div class="deck-route-field">
+            <div class="deck-route-heading">
+              <label :for="`${deckId}-route`">选择巡检路线</label>
+              <button type="button" class="deck-btn deck-route-configure" @click="emit('configure-routes')">配置巡检路线</button>
+            </div>
+            <select :id="`${deckId}-route`" :value="routeId" :disabled="!routes.length || patrol?.busy || !!patrol?.active"
+              @change="emit('route-change', $event.target.value)">
+              <option value="">{{ routes.length ? '请选择巡检路线' : routeStatus || '当前地图暂无路线' }}</option>
+              <option v-for="item in routes" :key="item.id" :value="item.id">{{ item.name }}</option>
+            </select>
+            <p v-if="routeStatus && routes.length" class="deck-hint" role="status">{{ routeStatus }}</p>
+          </div>
+        </div>
+        <button type="button" class="deck-btn deck-primary" :disabled="!routeId || !!patrolBlock || !!patrol?.busy" @click="emit('start-route')">
+          {{ patrol?.checking ? '正在启动…' : '开始巡检' }}
+        </button>
+        <p v-if="patrol?.feedback" class="deck-hint" role="alert">{{ patrol.feedback }}</p>
+        <p v-else-if="patrolBlock && routeId" class="deck-hint" role="status">{{ patrolBlock }}</p>
+        <template v-if="routeId && patrol?.dockReviewRouteId === routeId">
+          <p class="deck-hint">请先回到回充接近点，然后点击确定设置回充接近点。</p>
+          <button type="button" class="deck-btn" :disabled="patrol.busy || !!patrol.dockSetupBlock" @click="emit('set-dock-approach')">
+            {{ patrol.settingDock ? '正在设置回充接近点…' : '确定设置回充接近点' }}
+          </button>
+          <p v-if="patrol.dockSetupError" class="deck-hint" role="alert">{{ patrol.dockSetupError }}</p>
+          <p v-else-if="patrol.dockSetupBlock && !patrol.settingDock" class="deck-hint" role="status">{{ patrol.dockSetupBlock }}</p>
+        </template>
+        <p v-if="patrol?.dockSetupMessage" class="deck-hint" role="status">{{ patrol.dockSetupMessage }}</p>
+        <div v-if="patrol?.active || patrol?.pending || patrol?.dockNeedsReadback || routeId && patrolBlock?.includes('充电')" class="deck-pair">
+          <button type="button" class="deck-btn" @click="emit('patrol-control')">巡检控制</button>
+          <button v-if="patrol?.pending?.mapKey && !patrol.checking" type="button" class="deck-btn" :disabled="!!patrol.retryBlock"
+            :title="patrol.retryBlock" @click="emit('retry-patrol')">核对 / 重试原请求</button>
+        </div>
+        <template v-if="patrol?.pending">
+          <button type="button" class="deck-btn" :disabled="!patrol.canCheckPending" @click="emit('review-pending-launch')">
+            {{ patrol.checkingLaunch ? '正在核对任务状态…' : '核对任务状态' }}
+          </button>
+          <button v-if="patrol.canDismissPending" type="button" class="deck-btn" @click="emit('dismiss-pending-launch')">放弃上次启动请求</button>
+        </template>
+        <p v-if="patrol?.launchReviewMessage" class="deck-hint" role="status">{{ patrol.launchReviewMessage }}</p>
+      </div>
+
+      <form v-show="tab === 'mapping'" :id="`${deckId}-mapping`" class="deck-body" role="tabpanel"
+        :aria-labelledby="`${deckId}-mapping-tab`" @submit.prevent="mappingControls && !mappingControls.startBlock && mapName.trim() && emit('start-map', mapName.trim())">
+        <section class="deck-block" aria-label="建图状态">
+          <div class="block-head"><h3>地图采集</h3><span class="deck-status" :class="{ 'is-ready': mapping }">{{ mapping ? '建图中' : mappingControls?.known ? '待采集' : '正在核对状态' }}</span></div>
+          <label>地图名称
+            <input v-if="mapping" :value="mappingControls?.name" disabled placeholder="设备上的建图会话" />
+            <input v-else v-model="mapName" type="text" maxlength="112" autocomplete="off" spellcheck="false"
+              placeholder="例如 workshop-01" :disabled="!!mappingControls?.pending || !!mappingControls?.uncertain" />
+          </label>
+          <button v-if="!mapping" type="submit" class="deck-btn deck-primary" :disabled="!!liveMappingBlock || !mapName.trim()"
+            :title="liveMappingBlock || (!mapName.trim() ? '请先输入地图名称' : undefined)" :aria-describedby="`${deckId}-mapping-status`">开始建图</button>
+          <button v-else type="button" class="deck-btn deck-primary" :disabled="!!mappingControls?.stopBlock" @click="emit('save-map')">停止并保存地图</button>
+          <button v-if="mappingControls?.applyName" type="button" class="deck-btn" :disabled="!!mappingControls.pending || !!mappingControls.applyBlock" @click="emit('apply-saved-map')">激活「{{ mappingControls.applyName }}」并重启定位</button>
+        </section>
+        <p :id="`${deckId}-mapping-status`" class="deck-hint" role="status">{{ mappingControls?.pending ? '正在处理地图操作…'
+          : liveMappingBlock || mappingControls?.message || (mapping ? '三维场景显示实时雷达点云。' : '输入地图名称后开始采集。') }}</p>
+        <p v-if="mappingControls?.error" class="deck-hint" role="alert">{{ mappingControls.error }}</p>
+        <button v-if="liveMappingBlock && !mappingControls?.pending" type="button" class="deck-btn" :disabled="mappingControls?.refreshing"
+          @click="emit('refresh-map-status')">{{ mappingControls?.refreshing ? '正在刷新地图状态…' : '刷新地图状态' }}</button>
+        <button v-if="mappingControls?.uncertain" type="button" class="deck-btn" :disabled="!mappingControls.canRelease" @click="emit('release-map-operation')">已核对，解除等待</button>
+        <button type="button" class="deck-btn" @click="emit('live-destination', 'maps')">实机地图管理</button>
+      </form>
+
+      <div v-show="tab === 'manual'" :id="`${deckId}-manual`" class="deck-body" role="tabpanel"
+        :aria-labelledby="`${deckId}-manual-tab`">
+        <button type="button" class="deck-btn deck-primary" @click="emit('live-destination', 'm20')">打开 M20 实机工作台</button>
+      </div>
+    </template>
+    <template v-else>
     <div v-show="tab === 'navigation'" :id="`${deckId}-navigation`" class="deck-body" role="tabpanel"
       :aria-labelledby="`${deckId}-navigation-tab`">
       <div class="deck-fields">
-        <label>选择地图
+        <label>演示地图
           <select :value="mapId" :disabled="workLocked || !maps.length" @change="emit('map-change', $event.target.value)">
             <option value="" disabled>{{ maps.length ? '请选择巡检地图' : '暂无地图' }}</option>
             <optgroup v-if="archivedMaps.length" label="已有地图">
@@ -318,6 +427,7 @@ onBeforeUnmount(() => {
       </div>
       <p class="deck-hint" role="status">{{ jogHint }}</p>
     </div>
+    </template>
   </section>
 </template>
 
@@ -410,14 +520,14 @@ onBeforeUnmount(() => {
   white-space: nowrap;
 }
 .deck-status.is-ready { color: var(--status-ok); }
-.control-deck label {
+.control-deck label, .control-deck :deep(.current-map label) {
   display: grid;
   min-width: 0;
   gap: 5px;
   color: var(--deck-dim);
   font-size: 12px;
 }
-.control-deck select, .control-deck input[type=text] {
+.control-deck select, .control-deck input[type=text], .control-deck :deep(.current-map select) {
   min-width: 0;
   min-height: 32px;
   width: 100%;
@@ -430,7 +540,7 @@ onBeforeUnmount(() => {
   font: inherit;
   font-size: 13px;
 }
-.control-deck select:disabled, .control-deck input:disabled { opacity: 0.65; }
+.control-deck select:disabled, .control-deck input:disabled, .control-deck :deep(.current-map select:disabled) { opacity: 0.65; }
 .deck-route-field { display: grid; min-width: 0; gap: 5px; }
 .deck-route-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 8px; }
 .deck-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }

@@ -18,6 +18,7 @@ const dark = {
     scale: '#bed2e6',
     route: '#f3af68',
     routeLight: '#ffcf99',
+    routeVisited: '#4bdba3',
     nodeFill: '#203149',
     robotFill: '#26384e',
     draft: '#74dbef',
@@ -33,11 +34,13 @@ const dark = {
     middle: '#78b7d7',
     high: '#d4eaf9',
     route: '#f4ad66',
+    routeVisited: '#4bdba3',
     robot: '#ffbd7d',
     markerFill: '#213147',
     draft: '#74dbef',
     scanLine: '#61badb',
     scanHit: '#79d6ee',
+    liveScan: '#48f2e3',
   },
 }
 
@@ -61,6 +64,7 @@ const light = {
     scale: '#3b5775',
     route: '#99490c',
     routeLight: '#7b3605',
+    routeVisited: '#08744f',
     nodeFill: '#fff6e7',
     robotFill: '#fff7e9',
     draft: '#216783',
@@ -76,11 +80,13 @@ const light = {
     middle: '#406e91',
     high: '#20476c',
     route: '#aa5314',
+    routeVisited: '#08744f',
     robot: '#aa4d0c',
     markerFill: '#fff4de',
     draft: '#216783',
     scanLine: '#367d9d',
     scanHit: '#216783',
+    liveScan: '#007d86',
   },
 }
 
