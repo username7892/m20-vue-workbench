@@ -50,7 +50,7 @@ npm start
 bash scripts/prepare-docker-release.sh HEAD /tmp/m20-workbench-release.tar.gz
 ```
 
-把发布包解压到 GOS 的发布目录。工作台通过主机网络访问 GOS 上已有的 Spring Boot 和媒体服务，部署使用端口 `5178`。无外网的 GOS 可以提前从联网电脑传入与 GOS 架构匹配的 `node:22-bookworm` 镜像，再使用 `docker load` 导入。
+把发布包解压到 GOS 的发布目录。工作台通过主机网络访问 GOS 上已有的 Spring Boot 和媒体服务，部署使用端口 `5178`。无外网的 GOS 可以提前从联网电脑传入与 GOS 架构匹配的 `node:22-bookworm` 和 `mwader/static-ffmpeg:8.0.1` 镜像，再使用 `docker load` 导入。FFmpeg 用于相机快照。
 
 为 Compose 配置下列环境变量。SSH 密钥和 `known_hosts` 使用 GOS 已有文件，只读挂载。
 

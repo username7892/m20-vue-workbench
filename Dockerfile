@@ -1,4 +1,6 @@
 ARG NODE_BASE=node:22-bookworm
+ARG FFMPEG_BASE=mwader/static-ffmpeg:8.0.1
+FROM ${FFMPEG_BASE} AS ffmpeg
 FROM ${NODE_BASE}
 
 ARG APP_UID=1000
@@ -10,6 +12,7 @@ RUN if [ "$APP_GID" != 1000 ]; then groupmod -g "$APP_GID" node; fi \
 ENV NODE_ENV=production
 WORKDIR /app
 COPY package.json localMapsPlugin.js ./
+COPY --from=ffmpeg /ffmpeg /usr/local/bin/ffmpeg
 COPY server ./server
 COPY node_modules ./node_modules
 COPY dist ./dist
