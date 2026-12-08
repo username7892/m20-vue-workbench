@@ -10,14 +10,15 @@ interface ScanFrame {
 }
 
 const maxPoints = 10_000
+const mappingTopic = '/SLAM_ALIGNED_POINTS'
 const scanTopics = {
   lidar: ['/LIDAR/POINTS'],
   aligned: ['/ALIGNED_POINTS'],
-  mapping: ['/LIDAR/POINTS', '/CLOUD_REGISTERED_BODY', '/LOC_BODY_POINTS'],
+  mapping: [mappingTopic, '/LIDAR/POINTS', '/CLOUD_REGISTERED_BODY', '/LOC_BODY_POINTS'],
 }
 
 export function useWorkbenchScan(enabled: Ref<boolean>, mapId: Ref<string>, mapRevision: Ref<string | undefined>, source: Ref<keyof typeof scanTopics>) {
-  const latest = shallowRef<{ revision?: string; topic: ScanFrame['topic']; points: Float32Array } | null>(null)
+  const latest = shallowRef<{ revision?: string; frame: string; topic: string; points: Float32Array } | null>(null)
   const status = ref('')
   watch([enabled, mapId, source], ([active, id, selected], _, onCleanup) => {
     const sensorView = selected === 'mapping'
@@ -32,7 +33,7 @@ export function useWorkbenchScan(enabled: Ref<boolean>, mapId: Ref<string>, mapR
     stream.onmessage = event => {
       try {
         const frame: ScanFrame = JSON.parse(event.data)
-        const validFrame = sensorView ? frame.frame === 'sensor' : frame.frame === 'map' && frame.mapId === id
+        const validFrame = sensorView ? frame.frame === (frame.topic === mappingTopic ? 'mapping' : 'sensor') : frame.frame === 'map' && frame.mapId === id
           && frame.mapRevision && (!mapRevision.value || mapRevision.value === frame.mapRevision)
         if (!validFrame || !scanTopics[selected].includes(frame.topic)
           || !Number.isSafeInteger(frame.count) || frame.count <= 0 || frame.count > maxPoints
@@ -46,7 +47,7 @@ export function useWorkbenchScan(enabled: Ref<boolean>, mapId: Ref<string>, mapR
           if (!Number.isFinite(value)) return
           points[i] = value
         }
-        latest.value = { revision: frame.mapRevision, topic: frame.topic, points }
+        latest.value = { revision: frame.mapRevision, frame: frame.frame, topic: frame.topic, points }
         status.value = ''
         clearTimeout(expiry)
         expiry = setTimeout(() => {

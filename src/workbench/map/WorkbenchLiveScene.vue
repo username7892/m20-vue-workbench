@@ -43,6 +43,14 @@ const ready = computed(() => rasterView.value ? Boolean(viewRaster.value) : Bool
 const selectedLayers = computed(() => rasterView.value ? layers2D.value : layers3D.value)
 const heightLimit = ref(2.6)
 const hideScanGround = ref(true)
+const hideMappingGround = ref(false)
+const hideGround = computed({
+  get: () => mappingPreview.value ? hideMappingGround.value : hideScanGround.value,
+  set(value) {
+    if (mappingPreview.value) hideMappingGround.value = value
+    else hideScanGround.value = value
+  },
+})
 const groundLimit = ref(-0.10)
 const scanPointSize = ref(4)
 const scanSource = ref('lidar')
@@ -59,7 +67,7 @@ const displayMapPoints = computed(() => {
 const displayScanPoints = computed(() => clipPointCloudHeight(
   scan.value?.points,
   clipTop.value ? heightLimit.value : Infinity,
-  hideScanGround.value ? groundLimit.value : -Infinity,
+  hideGround.value ? groundLimit.value : -Infinity,
 ))
 const scanColor = computed(() => mapAppearance(props.appearance).cloud.liveScan)
 const patrolColors = computed(() => occupancyAppearance(props.appearance))
@@ -191,7 +199,7 @@ function readHeightLimit(event, previous) {
         <component :is="rasterView ? Map : Layers3" :size="21" aria-hidden="true" />
         <div><h2 id="live-cloud-heading">{{ rasterView ? '实机二维栅格地图' : '三维点云与导航场景' }}</h2>
           <div class="map-meta">
-            <template v-if="mappingPreview">{{ mappingName ? `${mappingName} · ` : '' }}建图中 · 雷达视角</template>
+            <template v-if="mappingPreview">{{ mappingName ? `${mappingName} · ` : '' }}建图中<span v-if="scan"> · {{ scan.frame === 'mapping' ? '建图坐标' : '雷达视角' }}</span></template>
             <template v-else>
               <span v-if="activeMapId">{{ activeMapId }} · </span>实机活动地图
               <span v-if="viewRaster"> · {{ viewMap.widthCells }} × {{ viewMap.heightCells }} 格</span>
@@ -234,8 +242,8 @@ function readHeightLimit(event, previous) {
               </select>
               <span v-if="scan" class="scan-topic" :style="{color: scanColor}">实时 · {{ mappingPreview ? `${scan.topic} · ` : '' }}{{ (displayScanPoints.length / 3).toLocaleString('zh-CN') }} 点</span>
               <span v-else role="status">{{ scanStatus || '等待与活动地图对齐的实时点云…' }}</span>
-              <label class="layer-choice"><input v-model="hideScanGround" type="checkbox">去地面</label>
-              <label v-if="hideScanGround">
+              <label class="layer-choice"><input v-model="hideGround" type="checkbox">去地面</label>
+              <label v-if="hideGround">
                 Z 下限（米） <input type="number" step="0.01" required :value="groundLimit"
                   @change="groundLimit = readHeightLimit($event, groundLimit)">
               </label>
@@ -243,7 +251,7 @@ function readHeightLimit(event, previous) {
                 实时点大小 <input v-model.number="scanPointSize" type="range" min="1" max="10" step="0.5"
                   :aria-valuetext="scanPointSize + ' 像素'"> <span>{{ scanPointSize }} px</span>
               </label>
-              <span v-if="hideScanGround && clipTop && groundLimit > heightLimit" role="status">Z 下限高于上限</span>
+              <span v-if="hideGround && clipTop && groundLimit > heightLimit" role="status">Z 下限高于上限</span>
             </template>
           </div>
           <div v-if="route?.length && renderLayers.route" class="patrol-legend" role="status" aria-label="巡检路线进度">

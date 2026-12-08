@@ -12,6 +12,7 @@ import time
 
 
 TOPICS = ('/LIDAR/POINTS', '/ALIGNED_POINTS')
+MAPPING_TOPIC = '/SLAM_ALIGNED_POINTS'
 BODY_TOPICS = ('/CLOUD_REGISTERED_BODY', '/LOC_BODY_POINTS')
 MAP_ROOT = '/var/opt/robot/data/maps'
 MAP_NAMES = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}')
@@ -19,6 +20,7 @@ MAX_SAMPLE_COUNT = 40000
 MAX_OUTPUT_POINTS = 8000
 MAX_FRAME_AGE = 0.75
 FRAME_PERIOD = 1 / 3
+MAPPING_FALLBACK_DELAY = 2.5
 
 
 def active_map():
@@ -113,7 +115,7 @@ def voxel_points(message, transform):
 
 def read_scan(topic, frame_mode='map'):
     import rclpy
-    from rclpy.qos import qos_profile_sensor_data
+    from rclpy.qos import QoSProfile, QoSReliabilityPolicy, qos_profile_sensor_data
     from rclpy.time import Time
     from sensor_msgs.msg import PointCloud2
 
@@ -126,7 +128,7 @@ def read_scan(topic, frame_mode='map'):
         tf_listener = TransformListener(tf_buffer, node)
 
     frames = deque(maxlen=16 if frame_mode == 'sensor' else 8)
-    sources = (topic, *BODY_TOPICS) if frame_mode == 'sensor' else (topic,)
+    sources = (MAPPING_TOPIC, topic, *BODY_TOPICS) if frame_mode == 'sensor' else (topic,)
 
     def frame_tag():
         return active_map() if frame_mode == 'map' else ()
@@ -149,10 +151,13 @@ def read_scan(topic, frame_mode='map'):
             return None
         return transform_points(transform.transform)
 
+    mapping_qos = QoSProfile(depth=2, reliability=QoSReliabilityPolicy.RELIABLE)
     subscriptions = [node.create_subscription(PointCloud2, source,
-        lambda message, source=source: receive(message, source), qos_profile_sensor_data) for source in sources]
+        lambda message, source=source: receive(message, source),
+        mapping_qos if source == MAPPING_TOPIC else qos_profile_sensor_data) for source in sources]
     last_sent = time.monotonic()
     last_sample = 0.0
+    last_mapping_frame = -math.inf
     try:
         # Exit on a data drought. The browser can reconnect while the layer is enabled.
         while rclpy.ok() and time.monotonic() - last_sent < 8:
@@ -171,6 +176,8 @@ def read_scan(topic, frame_mode='map'):
             for arrived, map_tag, source, message in candidates:
                 if map_tag != current:
                     continue
+                if source != MAPPING_TOPIC and now - last_mapping_frame < MAPPING_FALLBACK_DELAY:
+                    continue
                 transform = to_map(message) if frame_mode == 'map' else lambda x, y, z: (x, y, z)
                 if transform is None:
                     continue
@@ -180,13 +187,15 @@ def read_scan(topic, frame_mode='map'):
                 if frame_tag() != current:
                     break
                 frame = {
-                    'frame': frame_mode, 'topic': source,
+                    'frame': 'mapping' if source == MAPPING_TOPIC else frame_mode, 'topic': source,
                     'count': len(points)//3, 'xyz': base64.b64encode(points.tobytes()).decode('ascii'),
                 }
                 if frame_mode == 'map':
                     frame.update(mapId=current[0], mapRevision=current[1])
                 print(json.dumps(frame, separators=(',', ':')))
                 last_sent, last_sample = time.monotonic(), arrived
+                if source == MAPPING_TOPIC:
+                    last_mapping_frame = last_sent
                 break
     finally:
         if tf_listener is not None:
