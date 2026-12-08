@@ -13,6 +13,7 @@ import time
 
 TOPICS = ('/LIDAR/POINTS', '/ALIGNED_POINTS')
 MAPPING_TOPIC = '/SLAM_ALIGNED_POINTS'
+MAPPING_ODOMETRY = '/SLAM_ODOM'
 BODY_TOPICS = ('/CLOUD_REGISTERED_BODY', '/LOC_BODY_POINTS')
 MAP_ROOT = '/var/opt/robot/data/maps'
 MAP_NAMES = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}')
@@ -20,6 +21,7 @@ MAX_SAMPLE_COUNT = 40000
 MAX_OUTPUT_POINTS = 8000
 MAX_FRAME_AGE = 0.75
 FRAME_PERIOD = 1 / 3
+POSE_PERIOD = 1 / 5
 MAPPING_FALLBACK_DELAY = 2.5
 
 
@@ -56,6 +58,23 @@ def transform_points(transform):
         2*(xy+wz)*a + (1-2*(xx+zz))*b + 2*(yz-wx)*c + dy,
         2*(xz-wy)*a + 2*(yz+wx)*b + (1-2*(xx+yy))*c + dz,
     )
+
+
+def mapping_pose(message):
+    frame = message.header.frame_id.lstrip('/')
+    position = message.pose.pose.position
+    rotation = message.pose.pose.orientation
+    norm = math.hypot(rotation.x, rotation.y, rotation.z, rotation.w)
+    if not frame or not all(map(math.isfinite, (position.x, position.y, position.z, norm))) or norm < 1e-8:
+        return None
+    x, y, z, w = (value / norm for value in (rotation.x, rotation.y, rotation.z, rotation.w))
+    return {
+        'frame': 'mapping-pose', 'coordinateFrame': frame, 'topic': MAPPING_ODOMETRY,
+        'x': position.x, 'y': position.y, 'z': position.z,
+        'roll': math.atan2(2*(w*x + y*z), 1 - 2*(x*x + y*y)),
+        'pitch': math.asin(max(-1, min(1, 2*(w*y - z*x)))),
+        'yaw': math.atan2(2*(w*z + x*y), 1 - 2*(y*y + z*z)),
+    }
 
 
 def voxel_points(message, transform):
@@ -129,6 +148,7 @@ def read_scan(topic, frame_mode='map'):
 
     frames = deque(maxlen=16 if frame_mode == 'sensor' else 8)
     sources = (MAPPING_TOPIC, topic, *BODY_TOPICS) if frame_mode == 'sensor' else (topic,)
+    latest_pose = None
 
     def frame_tag():
         return active_map() if frame_mode == 'map' else ()
@@ -136,7 +156,15 @@ def read_scan(topic, frame_mode='map'):
     def receive(message, source):
         if source in BODY_TOPICS and message.header.frame_id not in ('base_link', 'body'):
             return
+        if source == MAPPING_TOPIC and not message.header.frame_id.lstrip('/'):
+            return
         frames.append((time.monotonic(), frame_tag(), source, message))
+
+    def receive_pose(message):
+        nonlocal latest_pose
+        pose = mapping_pose(message)
+        if pose is not None:
+            latest_pose = (time.monotonic(), pose)
 
     def to_map(message):
         frame = message.header.frame_id
@@ -155,14 +183,21 @@ def read_scan(topic, frame_mode='map'):
     subscriptions = [node.create_subscription(PointCloud2, source,
         lambda message, source=source: receive(message, source),
         mapping_qos if source == MAPPING_TOPIC else qos_profile_sensor_data) for source in sources]
+    if frame_mode == 'sensor':
+        from nav_msgs.msg import Odometry
+        subscriptions.append(node.create_subscription(Odometry, MAPPING_ODOMETRY, receive_pose, mapping_qos))
     last_sent = time.monotonic()
+    last_pose_sent = 0.0
     last_sample = 0.0
     last_mapping_frame = -math.inf
     try:
         # Exit on a data drought. The browser can reconnect while the layer is enabled.
-        while rclpy.ok() and time.monotonic() - last_sent < 8:
+        while rclpy.ok() and time.monotonic() - max(last_sent, last_pose_sent) < 8:
             rclpy.spin_once(node, timeout_sec=0.05)
             now = time.monotonic()
+            if latest_pose and latest_pose[0] > last_pose_sent and now - last_pose_sent >= POSE_PERIOD:
+                print(json.dumps(latest_pose[1], separators=(',', ':')))
+                last_pose_sent = now
             if not frames or now - last_sent < FRAME_PERIOD:
                 continue
             current = frame_tag()
@@ -192,6 +227,8 @@ def read_scan(topic, frame_mode='map'):
                 }
                 if frame_mode == 'map':
                     frame.update(mapId=current[0], mapRevision=current[1])
+                elif source == MAPPING_TOPIC:
+                    frame['coordinateFrame'] = message.header.frame_id.lstrip('/')
                 print(json.dumps(frame, separators=(',', ':')))
                 last_sent, last_sample = time.monotonic(), arrived
                 if source == MAPPING_TOPIC:

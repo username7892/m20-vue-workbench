@@ -55,17 +55,20 @@ const groundLimit = ref(-0.10)
 const scanPointSize = ref(4)
 const scanSource = ref('lidar')
 const clipTop = computed(() => !rasterView.value && layers3D.value.clipTop)
-const scanEnabled = computed(() => mappingPreview.value || (!rasterView.value && ready.value && layers3D.value.liveScan && !props.catalogError && !props.changingMap))
-const mapRevision = computed(() => !mappingPreview.value && props.pose?.mapId === activeMapId.value ? props.pose?.mapRevision : undefined)
-const scanView = computed(() => mappingPreview.value ? 'mapping' : scanSource.value)
-const { scan, status: scanStatus } = useWorkbenchScan(scanEnabled, activeMapId, mapRevision, scanView)
+const scanEnabled = computed(() => props.mapping || (!rasterView.value && ready.value && layers3D.value.liveScan && !props.catalogError && !props.changingMap))
+const scanMapId = computed(() => props.mapping ? '' : activeMapId.value)
+const mapRevision = computed(() => !props.mapping && props.pose?.mapId === activeMapId.value ? props.pose?.mapRevision : undefined)
+const scanView = computed(() => props.mapping ? 'mapping' : scanSource.value)
+const { scan, status: scanStatus, mappingPose, mappingPoints } = useWorkbenchScan(scanEnabled, scanMapId, mapRevision, scanView)
+const mappingCoordinates = computed(() => Boolean(mappingPose.value || mappingPoints.value))
+const previewPoints = computed(() => mappingPreview.value && mappingCoordinates.value ? mappingPoints.value : scan.value?.points)
 const displayMapPoints = computed(() => {
   if (mappingPreview.value) return undefined
   const points = assets.value?.points
   return clipTop.value ? clipPointCloudHeight(points, heightLimit.value) : points
 })
 const displayScanPoints = computed(() => clipPointCloudHeight(
-  scan.value?.points,
+  previewPoints.value,
   clipTop.value ? heightLimit.value : Infinity,
   hideGround.value ? groundLimit.value : -Infinity,
 ))
@@ -81,10 +84,10 @@ const relocationMap = computed(() => {
 defineExpose({ gridSize, relocationMap })
 const posePicking = computed(() => rasterView.value && props.picking)
 const renderLayers = computed(() => mappingPreview.value
-  ? { grid: layers3D.value.grid, liveScan: true, plan: false, cloud: false, robot: false, route: false }
+  ? { grid: layers3D.value.grid, liveScan: true, plan: false, cloud: false, robot: layers3D.value.robot, route: false }
   : { ...selectedLayers.value, plan: posePicking.value || selectedLayers.value.plan,
       rasterFloor: !rasterView.value && selectedLayers.value.plan })
-const layerItems = computed(() => mappingPreview.value ? [['grid', '网格'], ['clipTop', '隐藏顶部']] : [
+const layerItems = computed(() => mappingPreview.value ? [['grid', '网格'], ['robot', '机器狗'], ['clipTop', '隐藏顶部']] : [
   ['grid', '网格'],
   ...(assets.value?.raster ? [['plan', '栅格地图']] : []),
   ...(assets.value?.points ? [['cloud', rasterView.value ? '点云投影' : '点云地图']] : []),
@@ -95,8 +98,9 @@ const layerItems = computed(() => mappingPreview.value ? [['grid', '网格'], ['
 ])
 
 const poseOnMap = computed(() => {
+  if (mappingPreview.value) return mappingPose.value
   const pose = props.pose
-  return !mappingPreview.value && ready.value && pose?.frame === 'map' && pose.mapId === viewMap.value.id ? pose : null
+  return ready.value && pose?.frame === 'map' && pose.mapId === viewMap.value.id ? pose : null
 })
 
 function initialRasterFollow() {
@@ -199,7 +203,7 @@ function readHeightLimit(event, previous) {
         <component :is="rasterView ? Map : Layers3" :size="21" aria-hidden="true" />
         <div><h2 id="live-cloud-heading">{{ rasterView ? '实机二维栅格地图' : '三维点云与导航场景' }}</h2>
           <div class="map-meta">
-            <template v-if="mappingPreview">{{ mappingName ? `${mappingName} · ` : '' }}建图中<span v-if="scan"> · {{ scan.frame === 'mapping' ? '建图坐标' : '雷达视角' }}</span></template>
+            <template v-if="mappingPreview">{{ mappingName ? `${mappingName} · ` : '' }}建图中<span v-if="mappingCoordinates || scan"> · {{ mappingCoordinates ? '建图坐标' : '雷达视角' }}</span></template>
             <template v-else>
               <span v-if="activeMapId">{{ activeMapId }} · </span>实机活动地图
               <span v-if="viewRaster"> · {{ viewMap.widthCells }} × {{ viewMap.heightCells }} 格</span>
@@ -209,7 +213,7 @@ function readHeightLimit(event, previous) {
         </div>
       </div>
       <div class="map-actions" aria-label="实机地图视角">
-        <span class="map-state" role="status"><span class="light" :class="{ online: mappingPreview ? scan : poseOnMap }"></span>{{ mappingPreview ? scan ? '雷达点云已连接' : '等待雷达点云' : poseOnMap ? '/ODOM 已同步' : '等待活动地图位姿' }}</span>
+        <span class="map-state" role="status"><span class="light" :class="{ online: poseOnMap }"></span>{{ mappingPreview ? poseOnMap ? '/SLAM_ODOM 已同步' : '等待建图位姿' : poseOnMap ? '/ODOM 已同步' : '等待活动地图位姿' }}</span>
         <button class="button view-button" type="button" :disabled="!poseOnMap || posePicking" :aria-pressed="following" @click="stage?.follow()"><Focus :size="14" />跟随</button>
         <button v-if="!rasterView" class="button view-button" type="button" :disabled="!ready" :aria-pressed="top" @click="stage?.top()"><Compass :size="14" />Z 轴俯视</button>
         <button class="button view-button" type="button" :disabled="!ready" @click="stage?.reset()"><RotateCcw :size="14" />重置视图</button>
@@ -240,8 +244,12 @@ function readHeightLimit(event, previous) {
                 <option value="lidar">/LIDAR/POINTS</option>
                 <option value="aligned">/ALIGNED_POINTS</option>
               </select>
-              <span v-if="scan" class="scan-topic" :style="{color: scanColor}">实时 · {{ mappingPreview ? `${scan.topic} · ` : '' }}{{ (displayScanPoints.length / 3).toLocaleString('zh-CN') }} 点</span>
-              <span v-else role="status">{{ scanStatus || '等待与活动地图对齐的实时点云…' }}</span>
+              <span v-if="mappingPreview && mappingPoints" class="scan-topic" :style="{color: scanColor}">
+                <template v-if="scan?.frame === 'mapping'">{{ scan.topic }} · 本帧 {{ (scan.points.length / 3).toLocaleString('zh-CN') }} 点 · </template>
+                累计 {{ ((displayScanPoints?.length ?? 0) / 3).toLocaleString('zh-CN') }} 点
+              </span>
+              <span v-else-if="scan && (!mappingPreview || !mappingCoordinates)" class="scan-topic" :style="{color: scanColor}">实时 · {{ mappingPreview ? `${scan.topic} · ` : '' }}{{ ((displayScanPoints?.length ?? 0) / 3).toLocaleString('zh-CN') }} 点</span>
+              <span v-else role="status">{{ mappingCoordinates ? '等待建图点云…' : scanStatus || '等待与活动地图对齐的实时点云…' }}</span>
               <label class="layer-choice"><input v-model="hideGround" type="checkbox">去地面</label>
               <label v-if="hideGround">
                 Z 下限（米） <input type="number" step="0.01" required :value="groundLimit"
