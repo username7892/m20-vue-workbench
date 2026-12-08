@@ -1,9 +1,9 @@
 import { mapCloudVoxelSize } from '../../m20-console/pointCloudFilters.js'
 
-const maxPoints = 120_000
+export const mappingPointLimit = 20_000
 
 export function createMappingPointHistory() {
-  const samples = new Float32Array(maxPoints * 3)
+  const samples = new Float32Array(mappingPointLimit * 3)
   const occupied = new Set<string>()
   let cellSize = mapCloudVoxelSize
 
@@ -40,7 +40,7 @@ export function createMappingPointHistory() {
         const x = points[i]!, y = points[i + 1]!, z = points[i + 2]!
         let key = cell(x, y, z)
         if (occupied.has(key)) continue
-        while (occupied.size >= maxPoints) {
+        while (occupied.size >= mappingPointLimit) {
           // Retain the scan area at lower density when the preview reaches its budget.
           coarsen()
           changed = true

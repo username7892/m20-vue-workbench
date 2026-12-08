@@ -11,6 +11,7 @@ import PointCloudStage from './PointCloudStage.vue'
 import SceneCoordinates from './SceneCoordinates.vue'
 import WorkbenchSceneOverlays from './WorkbenchSceneOverlays.vue'
 import { mapAppearance, occupancyAppearance } from './mapAppearance.js'
+import { mappingPointLimit } from './mappingPointHistory'
 import { useWorkbenchScan } from '../useWorkbenchScan'
 
 const props = defineProps({ pose: Object, appearance: String, cloudStyle: String, mode: String, activeMapId: String,
@@ -246,7 +247,7 @@ function readHeightLimit(event, previous) {
               </select>
               <span v-if="mappingPreview && mappingPoints" class="scan-topic" :style="{color: scanColor}">
                 <template v-if="scan?.frame === 'mapping'">{{ scan.topic }} · 本帧 {{ (scan.points.length / 3).toLocaleString('zh-CN') }} 点 · </template>
-                累计 {{ ((displayScanPoints?.length ?? 0) / 3).toLocaleString('zh-CN') }} 点
+                累计 {{ ((displayScanPoints?.length ?? 0) / 3).toLocaleString('zh-CN') }} 点 · 上限 {{ mappingPointLimit.toLocaleString('zh-CN') }} 点
               </span>
               <span v-else-if="scan && (!mappingPreview || !mappingCoordinates)" class="scan-topic" :style="{color: scanColor}">实时 · {{ mappingPreview ? `${scan.topic} · ` : '' }}{{ ((displayScanPoints?.length ?? 0) / 3).toLocaleString('zh-CN') }} 点</span>
               <span v-else role="status">{{ mappingCoordinates ? '等待建图点云…' : scanStatus || '等待与活动地图对齐的实时点云…' }}</span>
