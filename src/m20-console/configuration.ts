@@ -1,5 +1,6 @@
 import { reactive } from 'vue'
 import { HttpError } from './api'
+import { scheduleMotionBlock } from './patrolSchedule'
 import type { Resource } from './polling'
 import type { Health,PatrolSchedule,Task } from './types'
 interface Context {busy:boolean;health:Resource<Health>;task:Resource<Task>;schedule:Resource<PatrolSchedule>;pendingLaunch:unknown;settingsOperation:{pending:boolean;uncertain:boolean}}
@@ -13,7 +14,8 @@ export function createConfigurationControl(context:Context,disposed:()=>boolean,
     if(configuration.uncertain)return '上次保存结果未知，请先重新读取服务器数据并核对'
     if(directUnknown()||context.pendingLaunch||context.settingsOperation.pending||context.settingsOperation.uncertain)return '控制或设置结果未确认，请先核对'
     if(context.health.stale||context.health.data?.status!=='UP'||Date.now()-context.health.updatedAt>15000)return '服务状态不可用，请刷新'
-    if(!allowSchedule&&(context.schedule.data?.enabled||context.schedule.data?.state==='STARTING'))return '请先停用周期巡检'
+    const scheduleBlock=scheduleMotionBlock(context.schedule.data)
+    if(!allowSchedule&&scheduleBlock)return scheduleBlock
     if(context.task.stale||context.task.error||context.task.loading||Date.now()-context.task.updatedAt>15000)return '任务状态未知，请刷新'
     if(!allowSchedule&&context.task.data&&!['SUCCEEDED','FAILED','CANCELED'].includes(context.task.data.status))return '任务运行中，暂不编辑配置'
     return ''

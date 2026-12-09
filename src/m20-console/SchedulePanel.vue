@@ -1,14 +1,23 @@
 <script setup lang="ts">
 import { computed, inject, onMounted, ref, watch } from 'vue'
 import { request } from './api'
+import { scheduleMotionBlock } from './patrolSchedule'
 import { consoleKey } from './store'
 import type { PatrolSchedule } from './types'
 
+const props = defineProps<{ activeMapKey?: string }>()
 const store=inject(consoleKey)!
 const routeId=ref(''),minutes=ref<string|number>('5'),siteConfirmed=ref(false),dirty=ref(false),pending=ref(false)
-const localError=ref(''),localMessage=ref('')
-const states:Record<string,string>={UNCONFIGURED:'未配置',DISABLED:'已停用',READY:'准备首轮',STARTING:'正在启动',RUNNING:'本轮运行中',WAITING:'等待下轮',WAITING_MANUAL:'等待手动任务结束',PAUSED:'已暂停，需人工核实'}
+const localError=ref(''),disableReadback=ref(false)
+const states:Record<string,string>={UNCONFIGURED:'未配置',DISABLED:'已停用',READY:'准备首轮',STARTING:'正在启动',STOPPING:'正在停用 · 核对本轮',RUNNING:'本轮运行中',WAITING:'等待下轮',WAITING_MANUAL:'等待手动任务结束',PAUSED:'已暂停，需人工核实'}
 const reasons:Record<string,string>={NOT_CONFIGURED:'请先保存路线与间隔',CONFIGURED_REQUIRES_CONFIRMATION:'配置已保存，等待现场确认',RESTART_REQUIRES_CONFIRMATION:'服务重启后须重新确认',OPERATOR_DISABLED:'操作员已停用后续轮次',ROUTE_CHANGED:'路线版本已变化，核实后重新配置',DOCK_PLAN_UNAVAILABLE:'地图、定位或充电位置状态已变化，请核对当前地图和充电记录后重新启用',ROUTE_PLAN_UNAVAILABLE:'请核对保存的路线和末点回充设置后重新启用',MANUAL_TASK_ACTIVE:'手动任务优先，计划不会抢占',CONTROL_DISABLED:'运动控制未启用',START_FAILED:'首轮或下轮启动失败',STATE_UNKNOWN:'后端状态待核实',STOP_REQUESTED:'已请求停止',CONFIG_READ_FAILED:'配置读取失败'}
+Object.assign(reasons, {
+  CANCELING_START: '正在撤销本轮启动',
+  START_ALREADY_COMMITTED: '本轮已发起，正在获取任务编号',
+  CURRENT_ROUND_CONTINUES: '后续轮次已停用，本轮继续执行',
+  CURRENT_ROUND_STATE_UNKNOWN: '后续轮次已停用，请在工作台核对已提交的本轮状态',
+  MAP_PLAN_UNAVAILABLE: '活动地图或路线所属地图无法确认，请核对后重新启用',
+})
 function parse(value:unknown):PatrolSchedule {
   if(!value||typeof value!=='object'||Array.isArray(value))throw new Error('周期计划响应不完整，结果未知')
   const v=value as Record<string,unknown>
@@ -28,10 +37,9 @@ const saved=computed(()=>{
 })
 const route=computed(()=>store.routes.data?.find(item=>item.id===routeId.value))
 const savedRoute=computed(()=>store.routes.data?.find(item=>item.id===saved.value?.routeId))
-const chargesAtEnd=computed(()=>savedRoute.value?.points.at(-1)?.pointTask?.action==='CHARGE')
 const currentMap=computed(()=>{
   const active=store.maps.data?.filter(map=>map.active)
-  return !store.maps.stale&&active?.length===1 ? active[0].id : ''
+  return !store.maps.stale&&active?.length===1&&active[0]?.id===props.activeMapKey ? active[0].id : ''
 })
 const routeMap=computed(()=>!store.routeMaps.stale ? store.routeMaps.data?.find(binding=>
   binding.routeId===savedRoute.value?.id&&binding.routeVersion===savedRoute.value?.version)?.mapKey : undefined)
@@ -49,18 +57,19 @@ function sharedBlock() {
   if(store.routes.loading||store.routes.stale||store.routes.error)return '已保存路线列表未就绪，请刷新'
   return ''
 }
-const saveBlock=computed(()=>sharedBlock()||(saved.value?.enabled||saved.value?.state==='STARTING'?'请先停用计划并等待本轮启动结束，再保存配置':!route.value?'请选择已保存路线':!validMinutes.value?'间隔须为 1–1440 的整数分钟':''))
+const saveBlock=computed(()=>sharedBlock()||scheduleMotionBlock(saved.value)||(!route.value?'请选择已保存路线':!validMinutes.value?'间隔须为 1–1440 的整数分钟':''))
 const enableBlock=computed(()=>{
   const reason=sharedBlock();if(reason)return reason
   if(store.configuration.uncertain||store.directOperation.uncertain||store.settingsOperation.uncertain)return '操作结果未知，请先核实'
   if(store.mapSession.loading||store.mapSession.stale||!store.mapSession.data)return '建图状态未知，请刷新核实'
   if(store.mapSession.data.mapping)return '正在建图或状态待核实，请先停止并保存'
   if(!store.health.data?.controlEnabled)return '机器人运动控制未启用'
-  if(saved.value?.enabled||saved.value?.state==='STARTING')return '计划已启用或正在启动，请观察后端状态'
+  const scheduleBlock=scheduleMotionBlock(saved.value);if(scheduleBlock)return scheduleBlock
   if(!saved.value?.routeId||!savedRoute.value)return '请先保存有效路线配置'
   if(unsaved.value)return '表单有未保存更改，请先保存或恢复已保存配置'
-  if(chargesAtEnd.value&&!routeMap.value)return '请先在巡检任务中核对路线所属地图并保存'
-  if(chargesAtEnd.value&&routeMap.value!==currentMap.value)return '请先切换到这条路线所属的地图并确认定位就绪'
+  if(!routeMap.value)return '请先在巡检任务中核对路线所属地图并保存'
+  if(!currentMap.value)return '等待 GOS 与 106 确认同一张活动地图'
+  if(routeMap.value!==currentMap.value)return `请先切换到路线所属地图「${routeMap.value}」并确认定位就绪`
   if(!siteConfirmed.value)return '请先确认现场长期巡检安全条件'
   return ''
 })
@@ -72,6 +81,7 @@ const nextStep=computed(()=>{
     case 'PAUSED':return '先核实下方暂停原因及机器人状态，不自动恢复；确认条件后重新启用。'
     case 'WAITING_MANUAL':return '等待手动任务完成；计划不会抢占或重叠运行。'
     case 'WAITING':return '等待后端到达下轮时间；停用可阻止后续轮次。'
+    case 'STOPPING':return '后续轮次已锁止，正在核对本轮是否已经启动。请观察当前任务。'
     default:return '观察当前任务与机器人反馈；停用仅阻止后续，不取消当前任务。'
   }
 })
@@ -80,34 +90,36 @@ async function write(kind:'save'|'enable') {
   const chosen=routeId.value,seconds=Number(minutes.value)*60
   const fingerprint=JSON.stringify([saved.value,route.value?.version,savedRoute.value?.version,routeMap.value,currentMap.value])
   const text=kind==='save'?`确认保存周期计划？\n路线：${route.value?.name} v${route.value?.version}\n每轮成功后间隔 ${minutes.value} 分钟。保存后保持停用，必须重新确认启用。`
-    :`确认启用并开始首轮？\n路线：${savedRoute.value?.name} v${savedRoute.value?.version}\n此后机器人将在每轮成功结束后等待 ${saved.value!.intervalSeconds/60} 分钟，再周期运动；关闭网页不会停止后端计划。请确认现场长期安全条件及操作员知情。`
+    :`确认启用并开始首轮？\n${savedRoute.value?.name} v${savedRoute.value?.version} · 地图 ${routeMap.value}\n此后机器人将在每轮成功结束后等待 ${saved.value!.intervalSeconds/60} 分钟，再周期运动；关闭网页不会停止后端计划。请确认现场长期安全条件及操作员知情。`
   if(!window.confirm(text))return
   if((kind==='save'?saveBlock.value:enableBlock.value)||chosen!==routeId.value||seconds!==Number(minutes.value)*60||fingerprint!==JSON.stringify([saved.value,route.value?.version,savedRoute.value?.version,routeMap.value,currentMap.value]))return
-  pending.value=true;localError.value='';localMessage.value=''
+  pending.value=true;localError.value='';disableReadback.value=false
+  store.schedule.invalidate()
   try{
     const result=await store.writeConfiguration(async()=>{
       const value=parse(await request(kind==='save'?'/api/patrol/schedule':'/api/patrol/schedule/enable',{
         method:kind==='save'?'PUT':'POST',body:JSON.stringify(kind==='save'?{routeId:chosen,intervalSeconds:seconds}
-          :{siteConfirmed:true,routeId:chosen,routeVersion:savedRoute.value?.version,...(chargesAtEnd.value&&{mapKey:routeMap.value})}),
+          :{siteConfirmed:true,routeId:chosen,routeVersion:savedRoute.value?.version,mapKey:routeMap.value}),
       }))
       if(kind==='save'&&(value.enabled||value.routeId!==chosen||value.intervalSeconds!==seconds)||kind==='enable'&&!value.enabled)
         throw new Error('周期计划响应与请求不一致，结果未知，请核实')
       return value
     },true)
-    if(result.ok){dirty.value=false;store.schedule.accept(result.value);siteConfirmed.value=false}
+    if(result.ok){dirty.value=false;store.schedule.invalidate();store.schedule.accept(result.value);siteConfirmed.value=false}
   }finally{pending.value=false}
 }
 async function disable() {
   // This safety operation is independent of the configuration lock. Never clear
   // another operation's uncertainty merely because disabling later rounds worked.
-  if(pending.value||!window.confirm('确认请求停用后续周期？不取消当前任务；如当前机器人需立即停止，请使用现有停止控制。'))return
+  if(pending.value||saved.value?.state==='STOPPING'||!window.confirm('确认停用周期巡检？还未发起的本轮会停止启动。已经发起的本轮请在当前任务中核对，需要停止时使用任务停止控制。'))return
   if(pending.value)return
-  pending.value=true;localError.value='';localMessage.value=''
+  pending.value=true;localError.value='';disableReadback.value=false
+  store.schedule.invalidate()
   try{
     const value=parse(await request('/api/patrol/schedule/disable',{method:'POST'}))
     if(value.enabled)throw new Error('停用响应仍为启用状态，结果未知')
-    store.schedule.accept(value);siteConfirmed.value=false
-    localMessage.value='服务器已确认停用后续轮次；不取消当前任务。'
+    store.schedule.invalidate();store.schedule.accept(value);siteConfirmed.value=false
+    disableReadback.value=true
   }catch(error){
     const detail=error instanceof Error?error.message:'未获得服务器结果'
     localError.value=`停用未确认：${detail}；结果未知，请刷新并核实，不可视为已停止。`
@@ -115,6 +127,16 @@ async function disable() {
     store.schedule.fail(new Error(localError.value))
   }finally{pending.value=false}
 }
+const disableFeedback=computed(()=>{
+  if(!disableReadback.value||store.schedule.stale||!saved.value)return ''
+  if(saved.value.state==='STOPPING')return '服务器正在核对本轮启动结果。'
+  if(saved.value.state==='DISABLED'){
+    if(saved.value.reason==='CURRENT_ROUND_CONTINUES')return '后续轮次已停用。本轮可在当前任务中查看和停止。'
+    if(saved.value.reason==='CURRENT_ROUND_STATE_UNKNOWN')return '后续轮次已停用。请刷新工作台并核对本轮状态。'
+    return '服务器已确认停用周期计划。'
+  }
+  return ''
+})
 function refresh(){void store.refresh().catch(error=>{localError.value=error instanceof Error?error.message:'刷新失败'})}
 function restore(){dirty.value=false;if(saved.value){routeId.value=saved.value.routeId||'';minutes.value=String(saved.value.intervalSeconds?saved.value.intervalSeconds/60:5)}siteConfirmed.value=false}
 function formatTime(value:string|null){return value?new Date(value).toLocaleString('zh-CN',{hour12:false}):'暂无安排'}
@@ -127,7 +149,7 @@ onMounted(refresh)
     <p class="schedule-help">每轮成功完成后等待指定间隔再启动，不重叠运行。计划由后端执行，不依赖网页保持打开。</p>
     <p v-if="store.schedule.loading||store.schedule.stale||!saved" class="schedule-warning" role="status">计划服务未加载或状态不可用，请刷新；不能据此认为计划已停用。</p>
     <template v-else>
-      <div class="schedule-status" role="status"><strong>{{ states[saved.state] }}{{ saved.enabled?' · 计划已启用':'' }}</strong><span>已保存路线：{{ saved.routeId||'未配置' }} <template v-if="saved.routeVersion!==null">v{{ saved.routeVersion }}</template></span><span>下轮时间：{{ formatTime(saved.nextRunAt) }}</span><span>最近任务：{{ saved.lastTaskId||'暂无' }}</span></div>
+      <div class="schedule-status" role="status"><strong>{{ states[saved.state] }}{{ saved.enabled?' · 计划已启用':'' }}</strong><span>已保存路线：{{ saved.routeId||'未配置' }} <template v-if="saved.routeVersion!==null">v{{ saved.routeVersion }}</template></span><span v-if="routeMap">路线地图 {{ routeMap }}</span><span>下轮时间：{{ formatTime(saved.nextRunAt) }}</span><span>最近任务：{{ saved.lastTaskId||'暂无' }}</span></div>
       <p v-if="saved.reason" class="schedule-warning">原因：{{ reasons[saved.reason]||'请根据后端原因核实' }} <code>{{ saved.reason }}</code></p>
     </template>
     <p v-if="store.schedule.error" class="schedule-error" role="alert">{{ store.schedule.error }}</p>
@@ -144,12 +166,12 @@ onMounted(refresh)
     <label class="schedule-site"><input v-model="siteConfirmed" data-testid="schedule-site" type="checkbox" :disabled="pending">我已核实现场长期巡检条件、路线安全、后续周期运动及人员知情。</label>
     <button data-testid="schedule-enable" :disabled="!!enableBlock" :title="enableBlock" @click="write('enable')">确认启用并开始首轮</button>
     <p v-if="enableBlock" class="schedule-help">{{ enableBlock }}</p>
-    <button data-testid="schedule-disable" class="schedule-disable" :disabled="pending" @click="disable">请求停用后续轮次</button>
-    <p class="schedule-help">停用不取消当前任务。即使其他操作结果未知，仍可尝试请求停用；必须收到有效响应才能确认。</p>
+    <button data-testid="schedule-disable" class="schedule-disable" :disabled="pending||saved?.state==='STOPPING'" @click="disable">{{ saved?.state==='STOPPING'?'正在核对本轮':'请求停用周期巡检' }}</button>
+    <p class="schedule-help">已经发起的本轮仍可在当前任务中查看和停止。</p>
     <p v-if="pending" role="status">请求处理中，请勿重复提交…</p>
     <p v-if="localError||store.configuration.error" class="schedule-error" role="alert">{{ localError||store.configuration.error }}</p>
     <p v-if="store.configuration.uncertain" class="schedule-warning" role="alert">操作结果未知，需读取服务器状态并人工核实；切换面板不会解除等待。</p>
-    <p v-if="localMessage" role="status">{{ localMessage }}</p>
+    <p v-if="disableFeedback" role="status">{{ disableFeedback }}</p>
     <p v-else-if="store.configuration.message" role="status">{{ store.configuration.message }}</p>
     <button :disabled="store.refreshing||pending" @click="refresh">刷新计划与任务状态</button>
   </section>

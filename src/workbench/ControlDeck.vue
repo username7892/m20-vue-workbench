@@ -383,7 +383,7 @@ onBeforeUnmount(() => {
         <p v-if="mappingControls?.error" class="deck-hint" role="alert">{{ mappingControls.error }}</p>
         <button v-if="liveMappingBlock && !mappingControls?.pending" type="button" class="deck-btn" :disabled="mappingControls?.refreshing"
           @click="emit('refresh-map-status')">{{ mappingControls?.refreshing ? '正在刷新地图状态…' : '刷新地图状态' }}</button>
-        <button v-if="mappingControls?.uncertain" type="button" class="deck-btn" :disabled="!mappingControls.canRelease" @click="emit('release-map-operation')">已核对，解除等待</button>
+        <button v-if="mappingControls?.uncertain" type="button" class="deck-btn" :disabled="!mappingControls.canRelease" @click="emit('release-map-operation')">{{ mappingControls.releaseLabel }}</button>
         <button type="button" class="deck-btn" @click="emit('live-destination', 'maps')">实机地图管理</button>
       </form>
 

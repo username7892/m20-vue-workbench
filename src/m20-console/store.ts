@@ -4,6 +4,7 @@ import { HttpError, request, requestId, startTask, taskAction } from './api'
 import { createPoller, createResource } from './polling'
 import { createDirectControl } from './directControl'
 import { createConfigurationControl } from './configuration'
+import { scheduleMotionBlock } from './patrolSchedule'
 import type { RfidConnection } from './rfidFeedback'
 import type { MapSession,PatrolSchedule,DockPreview } from './types'
 import type { Health, Robot, Route, RouteMapBinding, Task, MapMetadata, MapOption, Video, Rfid, Person, TaskMode, TaskAction, DetectionStreams, HelmetAlert } from './types'
@@ -243,7 +244,7 @@ export function createConsoleStore({ mapControlsOnly = false } = {}) {
     acknowledgeHelmetAlert() { if (state.helmetAlert) state.helmetAlert.acknowledged = true },
     async launch(routeId: string, mode: TaskMode, confirmed: boolean,autonomousPatrol=true, options: {dockCoordinateRevision?: number; mapKey?: string; routeVersion?: number; faceRecordedDock?: boolean} = {}) {
       syncPendingLaunch()
-      if (state.busy || direct.directOperation.uncertain || config.configuration.uncertain || state.mapSession.data?.mapping || state.schedule.data?.enabled || state.schedule.data?.state==='STARTING' || state.settingsOperation.pending || state.settingsOperation.uncertain || state.pendingLaunch || disposed || !confirmed || !routeId) return
+      if (state.busy || direct.directOperation.uncertain || config.configuration.uncertain || state.mapSession.data?.mapping || scheduleMotionBlock(state.schedule.data) || state.settingsOperation.pending || state.settingsOperation.uncertain || state.pendingLaunch || disposed || !confirmed || !routeId) return
       const needsDock=mode==='CHARGE'||state.routes.data?.find(r=>r.id===routeId)?.points.some(p=>p.pointTask?.action==='CHARGE')
       const dockCoordinateRevision = needsDock ? options.dockCoordinateRevision ?? (options.faceRecordedDock ? undefined : state.dockPreview?.revision) : undefined
       const pending = { routeId, mode, key: requestId(),autonomousPatrol,dockCoordinateRevision,mapKey:options.mapKey,routeVersion:options.routeVersion,faceRecordedDock:options.faceRecordedDock }
@@ -264,9 +265,9 @@ export function createConsoleStore({ mapControlsOnly = false } = {}) {
           return
         }
       }
-      if (pending && !state.busy && !direct.directOperation.uncertain && !config.configuration.uncertain && !state.mapSession.data?.mapping && !state.schedule.data?.enabled && state.schedule.data?.state!=='STARTING' && !state.settingsOperation.pending && !state.settingsOperation.uncertain && !disposed) return sendLaunch(pending)
+      if (pending && !state.busy && !direct.directOperation.uncertain && !config.configuration.uncertain && !state.mapSession.data?.mapping && !scheduleMotionBlock(state.schedule.data) && !state.settingsOperation.pending && !state.settingsOperation.uncertain && !disposed) return sendLaunch(pending)
     },
-    act(id: string, action: TaskAction) { if(action==='resume'&&(direct.directOperation.uncertain||config.configuration.uncertain||state.mapSession.data?.mapping||state.schedule.data?.enabled||state.schedule.data?.state==='STARTING'||state.settingsOperation.pending||state.settingsOperation.uncertain))return;return control(() => taskAction(id, action, requestId())) },
+    act(id: string, action: TaskAction) { if(action==='resume'&&(direct.directOperation.uncertain||config.configuration.uncertain||state.mapSession.data?.mapping||scheduleMotionBlock(state.schedule.data)||state.settingsOperation.pending||state.settingsOperation.uncertain))return;return control(() => taskAction(id, action, requestId())) },
   })
 }
 export const consoleKey: InjectionKey<ReturnType<typeof createConsoleStore>> = Symbol('console')

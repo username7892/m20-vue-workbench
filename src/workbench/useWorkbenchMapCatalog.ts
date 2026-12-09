@@ -10,6 +10,7 @@ export interface WorkbenchMapCatalog {
 export function useWorkbenchMapCatalog(enabled: Ref<boolean>) {
   const catalog = shallowRef<WorkbenchMapCatalog | null>(null)
   const catalogError = ref('')
+  const catalogReadAt = ref(0)
   let reader: { controller: AbortController; pending?: Promise<void> } | null = null
 
   function refresh() {
@@ -23,6 +24,7 @@ export function useWorkbenchMapCatalog(enabled: Ref<boolean>) {
           || (data.activeId !== null && !data.maps.includes(data.activeId))) throw new Error('地图目录响应无效')
         catalog.value = data
         catalogError.value = ''
+        catalogReadAt.value = Date.now()
       }).catch(error => {
         if (!current.controller.signal.aborted) catalogError.value = error.message
       }).finally(() => { current.pending = undefined })
@@ -41,8 +43,9 @@ export function useWorkbenchMapCatalog(enabled: Ref<boolean>) {
       reader = null
       catalog.value = null
       catalogError.value = ''
+      catalogReadAt.value = 0
     })
   }, { immediate: true })
 
-  return { catalog, catalogError, refresh }
+  return { catalog, catalogError, catalogReadAt, refresh }
 }

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, useId, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, useId, watch } from 'vue'
 import { createConsoleStore } from '../m20-console/store'
 import { request } from '../m20-console/api'
 import type { RelocationPose } from '../m20-console/mapPose'
@@ -8,15 +8,31 @@ import type { WorkbenchMapCatalog } from './useWorkbenchMapCatalog'
 import { routesForMap } from '../m20-console/routeMaps'
 import { useWorkbenchPatrol, type PatrolSnapshot } from './useWorkbenchPatrol'
 import type { WorkbenchOdometry } from './useWorkbenchOdometry'
+import { mapSwitchRequest, mapSwitchSending, rememberMapSwitch } from './workbenchMapSwitch'
 
-const props = defineProps<{ catalog: WorkbenchMapCatalog | null; catalogError: string; refreshCatalog: () => Promise<void>; lastPatrol: PatrolSnapshot | null; odometry: WorkbenchOdometry | null }>()
+const props = defineProps<{ catalog: WorkbenchMapCatalog | null; catalogError: string; catalogReadAt: number; refreshCatalog: () => Promise<void>; lastPatrol: PatrolSnapshot | null; odometry: WorkbenchOdometry | null }>()
 const emit = defineEmits<{ 'switching-change': [switching: boolean]; 'patrol-change': [snapshot: PatrolSnapshot | null] }>()
 const store = createConsoleStore({mapControlsOnly: true})
-const target = ref('')
+const target = computed(() => mapSwitchRequest.value?.id ?? '')
 const statusId = useId()
 const completed = ref('')
 const relocating = ref(false)
 const status = store.directOperation
+const restoredTarget = store.trackedMapSwitch()
+if (restoredTarget && restoredTarget !== target.value) {
+  rememberMapSwitch({ id: restoredTarget, requestedAt: Date.now() })
+} else if (!restoredTarget && !mapSwitchSending.value && target.value) rememberMapSwitch(null)
+const switchTimedOut = ref(false)
+const recoveryError = ref('')
+watch(mapSwitchRequest, (item, _, onCleanup) => {
+  switchTimedOut.value = false
+  if (!item) return
+  const deadline = item.verificationAt === undefined ? item.requestedAt + 130_000 : item.verificationAt + 15_000
+  const delay = deadline - Date.now()
+  if (delay <= 0) { switchTimedOut.value = true; return }
+  const timer = setTimeout(() => { switchTimedOut.value = true }, delay)
+  onCleanup(() => clearTimeout(timer))
+}, { immediate: true })
 const mappingNameKey = 'm20-workbench-mapping-name'
 interface MappingRequest { name: string; existing: string[] }
 const mappingRequest = ref<MappingRequest | null>(null)
@@ -37,6 +53,26 @@ const task = computed(() => store.task.stale ? null : store.task.data)
 const mapping = computed(() => !store.mapSession.stale && store.mapSession.data?.mapping === true)
 const mappingSettled = computed(() => !store.mapSession.stale && store.mapSession.data?.mapping === false)
 const readingControlState = computed(() => [store.health, store.robot, store.task, store.mapSession].some(resource => resource.loading))
+const canReviewSwitch = computed(() => Boolean(target.value && switchTimedOut.value && !mapSwitchSending.value && !status.pending))
+const switchNotice = computed(() => {
+  if (!target.value) return ''
+  if (status.pending || mapSwitchSending.value) return `正在应用 ${target.value} 并重启定位…`
+  if (switchTimedOut.value) return `未能确认已切换到 ${target.value}。请刷新状态，核对 106 和 GOS 报告的当前地图。`
+  return `${mapSwitchRequest.value?.accepted ? '切图请求已接受。' : ''}等待机器狗与 GOS 确认活动地图 ${target.value}…`
+})
+function verifiedActiveMap() {
+  const item = mapSwitchRequest.value
+  if (!item || mapSwitchSending.value || props.catalogError || !available.value.includes(activeId.value)
+    || !store.canResolveMapSwitch(item.id) || store.mapSession.data?.mapping !== false || store.schedule.data?.enabled !== false) return ''
+  const checkedAfter = item.verificationAt ?? item.requestedAt
+  const now = Date.now()
+  const isRecent = (time: number) => time >= checkedAfter && now - time < 15000
+  if (!isRecent(props.catalogReadAt) || ![store.maps, store.mapSession, store.schedule, store.task].every(resource =>
+    !resource.stale && !resource.error && !resource.loading && isRecent(resource.updatedAt))) return ''
+  const gosActive = store.maps.data?.filter(map => map.active === true)
+  return gosActive?.length === 1 && gosActive[0]?.id === activeId.value ? activeId.value : ''
+}
+const confirmedMap = computed(verifiedActiveMap)
 const savedName = computed(() => {
   const started = mappingRequest.value
   if (!started || !mappingSettled.value || props.catalogError) return ''
@@ -45,19 +81,22 @@ const savedName = computed(() => {
     && (id === started.name || id.startsWith(prefix) && /^\d{8}-\d{6}$/.test(id.slice(prefix.length))))
   return matches.includes(activeId.value) ? activeId.value : matches.length === 1 ? matches[0]! : ''
 })
-const startMappingBlock = computed(() => mappingOperation.value || target.value ? '正在执行地图操作'
+const startMappingBlock = computed(() => target.value ? switchNotice.value : mappingOperation.value ? '正在执行地图操作'
   : readingControlState.value ? '正在读取机器人和任务状态'
   : store.mapOperationBlock('START') || props.catalogError || (!props.catalog ? '正在读取地图目录' : ''))
-const stopMappingBlock = computed(() => mappingOperation.value || target.value ? '正在执行地图操作'
+const stopMappingBlock = computed(() => target.value ? switchNotice.value : mappingOperation.value ? '正在执行地图操作'
   : readingControlState.value ? '正在读取机器人和任务状态'
   : store.mapOperationBlock('SAVE') || (!mapping.value ? '当前未处于建图状态' : ''))
-const mappingControls = computed(() => ({ name: mappingName.value, pending: mappingOperation.value || Boolean(target.value),
+const mappingControls = computed(() => ({ name: mappingName.value, pending: mappingOperation.value || Boolean(target.value && !canReviewSwitch.value),
   refreshing: refreshingMapStatus.value, known: !store.mapSession.stale && typeof store.mapSession.data?.mapping === 'boolean',
   startBlock: startMappingBlock.value, stopBlock: stopMappingBlock.value,
   applyName: savedName.value,
   applyBlock: savedName.value ? store.mapOperationBlock('SWITCH', savedName.value) : '',
   message: completed.value || mappingMessage.value,
-  error: mappingError.value || (relocating.value ? '' : status.error), uncertain: status.uncertain, canRelease: store.canReleaseDirect() }))
+  error: recoveryError.value || mappingError.value || (relocating.value ? '' : status.error),
+  uncertain: target.value ? canReviewSwitch.value : status.uncertain,
+  canRelease: target.value ? canReviewSwitch.value && !refreshingMapStatus.value : store.canReleaseDirect(),
+  releaseLabel: target.value ? '核对并使用当前地图' : '已核对，解除等待' }))
 const mapRoutes = computed(() => store.routes.stale || store.routeMaps.stale ? []
   : routesForMap(store.routes.data, store.routeMaps.data, activeId.value))
 const routeStatus = computed(() => store.routes.error || store.routeMaps.error || (store.routes.loading || store.routeMaps.loading ? '正在读取路线…' : ''))
@@ -73,7 +112,7 @@ async function relocate(pose: RelocationPose, map: MapMetadata) {
 defineExpose({ task, patrol, mapping, mappingControls, startMapping, stopMapping, applySavedMap, refreshMapStatus, release,
   mapRoutes, routeStatus, relocationStatus, relocateBlock: store.relocateBlock, relocate })
 const guard = computed(() => {
-  if (target.value) return `等待机器狗确认活动地图 ${target.value}…`
+  if (target.value) return switchNotice.value
   if (props.catalogError) return props.catalogError
   if (!props.catalog) return '正在读取 106 的地图目录'
   if (readingControlState.value) return '正在读取机器人和任务状态'
@@ -90,13 +129,10 @@ onBeforeUnmount(() => {
   emit('switching-change', false)
 })
 
-watch([activeId, target, () => status.pending], ([active, requested, pending]) => {
-  if (requested && active === requested && !pending && !status.error) {
-    completed.value = `机器人已报告 ${requested} 为活动地图`
-    target.value = ''
-  }
+watch(confirmedMap, id => {
+  if (id && id === target.value && mapSwitchRequest.value?.accepted) finishMapSwitch(id)
 })
-watch(() => Boolean(target.value), switching => emit('switching-change', switching), {flush: 'sync'})
+watch(() => Boolean(target.value), switching => emit('switching-change', switching), { immediate: true, flush: 'sync' })
 
 async function switchMap(event: Event) {
   const select = event.currentTarget as HTMLSelectElement
@@ -110,12 +146,32 @@ async function applyMap(id: string, reapply = false) {
     || store.mapOperationBlock('SWITCH', id)) return
   if (!window.confirm(`将机器人切换到「${id}」并重启定位服务？`)) return
   completed.value = ''
+  recoveryError.value = ''
   relocating.value = false
-  target.value = id
-  const accepted = await store.mapOperation('SWITCH', id)
-  await props.refreshCatalog()
-  if (status.error && !status.uncertain) target.value = ''
-  return accepted === true
+  const item = { id, requestedAt: Date.now(), activatingSavedMap: reapply }
+  if (!rememberMapSwitch(item, true)) {
+    recoveryError.value = '无法保存切图记录，已阻止下发'
+    return
+  }
+  mapSwitchSending.value = true
+  try {
+    const accepted = await store.mapOperation('SWITCH', id, undefined, true)
+    if (accepted || status.uncertain) rememberMapSwitch({ ...item, accepted: accepted === true, verificationAt: Date.now() })
+    else rememberMapSwitch(null)
+  } finally {
+    mapSwitchSending.value = false
+  }
+  if (target.value) await refreshMapStatus()
+}
+
+function finishMapSwitch(id: string) {
+  const item = mapSwitchRequest.value
+  if (!item || verifiedActiveMap() !== id || !store.resolveMapSwitch(item.id)) return false
+  if (item.activatingSavedMap && item.id === id) rememberMapping(null)
+  completed.value = item.id === id ? `106 和 GOS 已确认 ${id} 为活动地图` : `已核对，继续使用当前活动地图 ${id}`
+  recoveryError.value = ''
+  rememberMapSwitch(null)
+  return true
 }
 
 function rememberMapping(requested: MappingRequest | null) {
@@ -165,17 +221,33 @@ async function stopMapping() {
 }
 
 async function applySavedMap() {
-  if (await applyMap(savedName.value, true)) rememberMapping(null)
+  await applyMap(savedName.value, true)
 }
 
-function release() {
-  if (store.releaseDirect(window.confirm('已在设备侧核对上次操作和当前活动地图？'))) target.value = ''
+async function release() {
+  const item = mapSwitchRequest.value
+  if (!item) {
+    store.releaseDirect(window.confirm('已在设备侧核对上次操作和当前活动地图？'))
+    return
+  }
+  if (!canReviewSwitch.value || refreshingMapStatus.value) return
+  recoveryError.value = ''
+  await refreshMapStatus()
+  if (mapSwitchRequest.value !== item) return
+  const id = confirmedMap.value
+  if (!id) {
+    recoveryError.value = '请等待 106 和 GOS 报告同一张活动地图，并确认设备无活动任务、建图或周期巡检。'
+    return
+  }
+  if (window.confirm(`106 和 GOS 均报告「${id}」为活动地图，现场核对后以此地图继续？`) && !finishMapSwitch(id)) {
+    recoveryError.value = '当前地图状态已过期或已变化，请刷新后重新核对。'
+  }
 }
 
 async function refreshMapStatus() {
   if (refreshingMapStatus.value) return
   refreshingMapStatus.value = true
-  try { await Promise.all([store.refresh(), props.refreshCatalog()]) }
+  try { await Promise.all([store.refresh(), props.refreshCatalog()]); await nextTick() }
   finally { refreshingMapStatus.value = false }
 }
 </script>
@@ -191,11 +263,12 @@ async function refreshMapStatus() {
       </option>
     </select>
     </label>
-    <p v-if="status.pending && target" :id="statusId" role="status">正在应用 {{ target }} 并重启定位…</p>
-    <p v-else-if="guard || completed" :id="statusId" role="status">{{ guard || completed }}</p>
+    <p v-if="guard || completed" :id="statusId" role="status">{{ guard || completed }}</p>
+    <p v-if="recoveryError" role="alert">{{ recoveryError }}</p>
     <p v-if="status.error && !relocating" role="alert">{{ status.error }}</p>
     <button v-if="guard && !status.pending" class="button" type="button" :disabled="refreshingMapStatus" @click="refreshMapStatus">{{ refreshingMapStatus ? '正在刷新地图状态…' : '刷新地图状态' }}</button>
-    <button v-if="status.uncertain" class="button" type="button" :disabled="!store.canReleaseDirect()" @click="release">已核对，解除等待</button>
+    <button v-if="canReviewSwitch" class="button" type="button" :disabled="refreshingMapStatus" @click="release">核对并使用当前地图</button>
+    <button v-else-if="!target && status.uncertain" class="button" type="button" :disabled="!store.canReleaseDirect()" @click="release">已核对，解除等待</button>
   </section>
 </template>
 

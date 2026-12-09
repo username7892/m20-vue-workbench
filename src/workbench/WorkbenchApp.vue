@@ -96,7 +96,7 @@ const currentMapPicker = ref(null)
 const realTasks = computed(() => activeSection.value === 'tasks')
 const tasksVisible = computed(() => realTasks.value || activeSection.value === 'simulation-tasks')
 const usesRobotMaps = computed(() => realWorkbench.value || realTasks.value || Object.hasOwn(m20Views, activeSection.value))
-const { catalog: mapCatalog, catalogError, refresh: refreshMapCatalog } = useWorkbenchMapCatalog(usesRobotMaps)
+const { catalog: mapCatalog, catalogError, catalogReadAt, refresh: refreshMapCatalog } = useWorkbenchMapCatalog(usesRobotMaps)
 const mapSwitching = ref(false)
 const liveRouteChoices = computed(() => catalogError.value || mapSwitching.value ? [] : currentMapPicker.value?.mapRoutes ?? [])
 const liveRouteIds = ref(new globalThis.Map())
@@ -146,6 +146,7 @@ watch(liveMapping, active => {
 })
 const livePreflight = computed(() => {
   if (livePicking.value) return { reason: '请先完成或退出重定位点选', action: 'exit-relocation' }
+  if (mapSwitching.value) return { reason: '切图结果待确认，请在「当前地图」中核对' }
   if (!livePatrol.value) return { reason: '正在读取巡检状态' }
   const result = livePatrol.value.preflight
   if (result?.action === 'relocate' && !livePickReady.value) return { ...result, action: 'refresh' }
@@ -828,7 +829,7 @@ function setLayer(id, checked) {
             @patrol-control="navigateSection('m20-tasks', { editorId: livePatrol?.active?.route?.id || liveRoute?.id })"
             @pick-pose="toggleLivePick" @confirm-pose="confirmLivePose" @live-destination="navigateSection($event)">
             <template #current-map>
-              <CurrentMapPicker ref="currentMapPicker" :catalog="mapCatalog" :catalog-error="catalogError" :refresh-catalog="refreshMapCatalog" :odometry="mapScenePose"
+              <CurrentMapPicker ref="currentMapPicker" :catalog="mapCatalog" :catalog-error="catalogError" :catalog-read-at="catalogReadAt" :refresh-catalog="refreshMapCatalog" :odometry="mapScenePose"
                 :last-patrol="lastPatrol" @patrol-change="lastPatrol = $event" @switching-change="mapSwitching = $event" />
             </template>
             <template #topic-recording>

@@ -3,6 +3,7 @@ import { request } from '../m20-console/api'
 import { PatrolDockError, patrolDockText, readPatrolDock, samePatrolDock } from '../m20-console/patrolDock'
 import { createPoller } from '../m20-console/polling'
 import { isAutonomousRoute } from '../m20-console/routeModel'
+import { scheduleMotionBlock } from '../m20-console/patrolSchedule'
 import type { createConsoleStore } from '../m20-console/store'
 import type { Route, Task, TaskAction } from '../m20-console/types'
 
@@ -71,19 +72,18 @@ export function useWorkbenchPatrol(
     if (checkingLaunch.value) return issue('正在核对上次启动请求')
     if (checking.value && !duringCheck) return issue('正在核对巡检状态')
     const robot = store.robot.data
+    const scheduleBlock = scheduleMotionBlock(store.schedule.data)
     if (!retry) {
       const reason = store.directBlock()
       if (reason) {
         if (store.busy || store.directOperation.pending || pending.value || store.settingsOperation.pending) return issue(reason)
-        if (store.mapSession.data?.mapping && !store.directOperation.uncertain && !store.configuration.uncertain
-          && !store.schedule.data?.enabled && store.schedule.data?.state !== 'STARTING') return issue(reason, 'mapping')
+        if (store.mapSession.data?.mapping && !store.directOperation.uncertain && !store.configuration.uncertain && !scheduleBlock) return issue(reason, 'mapping')
         if (store.directOperation.uncertain || store.configuration.uncertain || store.settingsOperation.uncertain
-          || store.schedule.data?.enabled || store.schedule.data?.state === 'STARTING') return issue(reason, 'details')
+          || scheduleBlock) return issue(reason, 'details')
         return issue(reason, 'refresh')
       }
     } else if (store.busy || store.directOperation.pending || store.directOperation.uncertain || store.configuration.uncertain
-      || store.settingsOperation.pending || store.settingsOperation.uncertain || store.schedule.data?.enabled
-      || store.schedule.data?.state === 'STARTING' || store.mapSession.data?.mapping) return issue('控制状态暂不可用')
+      || store.settingsOperation.pending || store.settingsOperation.uncertain || scheduleBlock || store.mapSession.data?.mapping) return issue('控制状态暂不可用')
     if (!fresh(store.health) || !fresh(store.robot) || !fresh(store.task) || !store.health.data?.controlEnabled || !robot?.reachable || robot.stale) return issue('正在确认机器人和任务状态', 'refresh')
     if (robot.hardwareEmergencyStop !== 0) return issue('请先核对实机急停状态')
     if (!robot.localizationReady) return issue('实机定位未就绪，请在当前地图上确认位姿', 'relocate')
@@ -191,7 +191,8 @@ export function useWorkbenchPatrol(
     if (action === 'resume') {
       if (task.status !== 'PAUSED') return '任务暂停后才可继续'
       if (store.configuration.uncertain || store.settingsOperation.pending || store.settingsOperation.uncertain) return '上次设置结果待核对'
-      if (store.schedule.data?.enabled || store.schedule.data?.state === 'STARTING') return '请先停用周期巡检'
+      const scheduleBlock = scheduleMotionBlock(store.schedule.data)
+      if (scheduleBlock) return scheduleBlock
       if (!fresh(store.mapSession) || !fresh(store.schedule) || store.mapSession.data?.mapping !== false) return '请确认建图已停止、巡检状态已同步'
       if (robot.hardwareEmergencyStop !== 0 || !robot.localizationReady || !robot.navigationReady) return '请核对急停状态，等待定位和导航就绪'
     }

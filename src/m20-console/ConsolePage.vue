@@ -18,6 +18,7 @@ import { isAutonomousRoute } from './routeModel'
 import { workbenchTools } from './sections.js'
 import { routesForMap } from './routeMaps'
 import { patrolDockText, readPatrolDock, samePatrolDock } from './patrolDock'
+import { scheduleMotionBlock } from './patrolSchedule'
 import type { WorkbenchMapCatalog } from '../workbench/useWorkbenchMapCatalog'
 const layout=inject(layoutKey,ref<'cockpit'|'handheld'>('cockpit'))
 const mainView=ref<'video'|'map'>('video')
@@ -130,7 +131,7 @@ const fresh = computed(() => !store.health.stale && !store.robot.stale && !store
 const blocked = computed(() => {
   if(store.configuration.uncertain)return '上次保存结果未知，请先读取服务器版本核对'
   if(store.mapSession.data?.mapping)return '建图中，请先停止并保存地图'
-  if(store.schedule.data?.enabled||store.schedule.data?.state==='STARTING')return '周期巡检已启用，请先停用后手动启动'
+  const scheduleBlock=scheduleMotionBlock(store.schedule.data);if(scheduleBlock)return scheduleBlock
   if(store.directOperation.uncertain)return '上次直接控制结果未确认，请先现场核对'
   if (store.settingsOperation.pending) return '设置正在应用，请等待完成'
   if (store.settingsOperation.uncertain) return '上次设置结果未确认，请先在对应设置中核对'
@@ -231,7 +232,11 @@ async function retryLaunch() {
   if (window.confirm(`确认核对/重试上一启动请求？\n路线：${pending.routeId}；模式：${pending.mode}\n使用原幂等键，可能继续完成原启动。请重新确认现场通道清空、急停可用且操作员在场。`)) await store.retryLaunch()
 }
 const taskControlsBlocked = computed(() => store.busy || store.directOperation.uncertain || store.task.stale || !fresh.value || !store.health.data?.controlEnabled)
-const resumeBlock=computed(()=>store.configuration.uncertain?'配置写入结果未知，请先核对':store.mapSession.data?.mapping?'建图中，不能继续巡检':store.schedule.data?.enabled||store.schedule.data?.state==='STARTING'?'请先停用周期巡检':store.settingsOperation.pending||store.settingsOperation.uncertain?'设置请求尚未确认':'')
+const resumeBlock=computed(()=>{
+  if(store.configuration.uncertain)return '配置写入结果未知，请先核对'
+  if(store.mapSession.data?.mapping)return '建图中，不能继续巡检'
+  return scheduleMotionBlock(store.schedule.data)||(store.settingsOperation.pending||store.settingsOperation.uncertain?'设置请求尚未确认':'')
+})
 function chargePanel() {mode.value='CHARGE';panel.value='tasks';confirmed.value=false;editor.state.adding=false}
 </script>
 
@@ -316,7 +321,7 @@ function chargePanel() {mode.value='CHARGE';panel.value='tasks';confirmed.value=
 
   <OperatorSettings v-if="panel === 'rfid' || panel === 'detections' || panel === 'sensors'" :kind="panel === 'detections' ? 'detection' : panel" />
   <RouteEditor v-if="panel==='routes'" :map-catalog-error="mapCatalogError" @pick="pickRoutePoints" @saved="id=>{selectedRouteId=id;routeChosenManually=true}"/>
-  <SchedulePanel v-if="panel==='schedule'"/>
+  <SchedulePanel v-if="panel==='schedule'" :active-map-key="mapCatalog?.activeId" />
   </div></aside>
   <div v-if="!panel && (store.operationError || store.pendingLaunch)" class="cockpit-alert" role="alert">{{ store.operationError || '上一启动结果未确认' }}<button @click="toggleTool('tasks')">查看任务</button></div>
   <HandheldDock v-if="layout==='handheld'" :main-view="mainView" :video-available="videoAvailable" @workspace="showWorkspace" @tool="toggleTool" @charge="chargePanel"/>
