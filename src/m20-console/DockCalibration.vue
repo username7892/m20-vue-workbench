@@ -2,8 +2,9 @@
 import { computed, inject, onUnmounted, reactive, ref, watch } from 'vue'
 import { HttpError } from './api'
 import { consoleKey } from './store'
-import { getDockCalibration, saveDockCalibration, type DockCalibration as Calibration, type DockPose as Dock } from './dockCalibration'
-const props=defineProps<{mapId:number}>()
+import { getDockCalibration, requireActiveDockMap, saveDockCalibration, type DockCalibration as Calibration, type DockPose as Dock } from './dockCalibration'
+const props=defineProps<{mapId:number;mapKey?:string}>()
+const emit=defineEmits<{saved: []}>()
 const store=inject(consoleKey)!
 const readDTO=ref<Calibration|null>(null),readState=ref<'loading'|'ready'|'missing'|'error'>('loading')
 const reading=ref(false),saving=ref(false),readError=ref(''),hint=ref(''),conflict=ref(false)
@@ -56,6 +57,7 @@ const robotBlock=computed(()=>{
   const resource=store.robot,robot=resource.data
   if(saving.value)return '保存处理中'
   if(resource.loading||resource.stale||resource.error||!robot?.reachable||robot.stale||store.now-resource.updatedAt>15000)return '机器人上报位姿不可达或已过期，请刷新后核实'
+  if(props.mapKey&&(!robot.localizationReady||robot.chargeState!==0))return '机器狗离桩并定位就绪后，可以填入当前位姿'
   if(![robot.x,robot.y,robot.z,robot.yaw].every(value=>typeof value==='number'&&Number.isFinite(value))||Math.abs(robot.yaw)>Math.PI)return '机器人 X/Y/Z 或朝向不完整，不能假定缺失坐标'
   return ''
 })
@@ -67,18 +69,23 @@ function fillRobot() {
 }
 async function save() {
   if(saveBlock.value||!pose.value)return
-  const id=props.mapId,seq=generation,version=readDTO.value?.version??0,value={...pose.value}
+  const id=props.mapId,mapKey=props.mapKey,seq=generation,version=readDTO.value?.version??0,value={...pose.value}
   if(!window.confirm(`明确确认保存充电接近点？\n地图 ${id}，读取版本 ${version}\nX ${value.x} / Y ${value.y} / Z ${value.z} 米，朝向 ${form.yaw}°\n必须核对物理充电接近点和朝向；这不是路线末点，不会自动执行充电或移动。`))return
   if(saveBlock.value||id!==props.mapId||seq!==generation||version!==(readDTO.value?.version??0)||JSON.stringify(value)!==JSON.stringify(pose.value))return
   saving.value=true;hint.value=''
   let rejectedConflict=false
   try{
+    if(mapKey){
+      try{await requireActiveDockMap(mapKey)}
+      catch(error){hint.value=error instanceof Error?error.message:String(error);return}
+      if(disposed||id!==props.mapId||mapKey!==props.mapKey||seq!==generation)return
+    }
     const result=await store.writeConfiguration(async()=>{
       try{return await saveDockCalibration(value,version)}
       catch(error){rejectedConflict=error instanceof HttpError&&error.status===409;throw error}
     },false,`dock:${id}`)
     if(disposed||id!==props.mapId||seq!==generation)return
-    if(result.ok){readDTO.value=result.value;fillDTO(result.value);readState.value='ready';hint.value='服务器已保存此地图的桩位，请核对只读坐标；未下发运动指令。'}
+    if(result.ok){readDTO.value=result.value;fillDTO(result.value);readState.value='ready';hint.value='回充接近点已保存。';emit('saved')}
     else if(rejectedConflict){conflict.value=true;hint.value='版本冲突，保留上次读取结果；请重新读取后核对，不能直接重复保存。'}
   }finally{saving.value=false}
 }
@@ -86,8 +93,8 @@ async function save() {
 
 <template>
   <section class="dock-calibration" aria-label="充电桩标定">
-    <header><strong>地图 {{ mapId }} · 充电接近点</strong><button type="button" data-testid="dock-read" :disabled="reading||saving" @click="load()">重新读取桩位</button></header>
-    <p class="dock-note">已有桩位自动使用，末点充电任务不是桩位。无需为了添加末点充电任务重复标定。</p>
+    <header><strong>{{ mapKey ? '手动标定接近点' : `地图 ${mapId} · 充电接近点` }}</strong><button type="button" data-testid="dock-read" :disabled="reading||saving" @click="load()">重新读取桩位</button></header>
+    <p v-if="!mapKey" class="dock-note">已有桩位自动使用，末点充电任务不是桩位。无需为了添加末点充电任务重复标定。</p>
     <p v-if="reading" role="status">正在读取当前地图桩位…</p>
     <p v-if="readError" class="dock-error" role="alert">{{ readError }}；读取失败不表示尚未标定。</p>
     <div v-if="readDTO" class="dock-readonly" :class="{'dock-old':readState!=='ready'}"><strong>{{ readState==='ready'?'已保存桩位':'上次读取桩位（当前状态未确认）' }} · v{{ readDTO.version }}</strong><span>X {{ readDTO.dock.x }} / Y {{ readDTO.dock.y }} / Z {{ readDTO.dock.z }} m</span><span>朝向 {{ (readDTO.dock.yaw*180/Math.PI).toFixed(2) }}°</span><small>更新时间 {{ readDTO.updatedAt }}</small></div>

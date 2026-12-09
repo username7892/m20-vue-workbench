@@ -1,7 +1,8 @@
 <script setup>
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, provide, ref, watch } from 'vue'
 import { ChevronDown, Plus, X } from 'lucide-vue-next'
 import { requestId } from '../../m20-console/api'
+import { consoleKey } from '../../m20-console/store'
 import InspectionRouteEditor from './InspectionRouteEditor.vue'
 import { useRobotInspectionRoutes } from './useRobotInspectionRoutes.js'
 
@@ -34,6 +35,7 @@ const dateFormat = new Intl.DateTimeFormat('zh-CN', {
 const { tasks, storageError, persist } = props.taskStore
 const currentCatalog = computed(() => props.mapCatalogError ? null : props.mapCatalog)
 const robot = useRobotInspectionRoutes(computed(() => props.active && props.real), currentCatalog, tasks)
+provide(consoleKey, robot.store)
 const visibleTasks = computed(() => props.real
   ? [...tasks.value.filter(task => !task.gosRouteId), ...robot.tasks.value] : tasks.value.filter(task => !task.gosRouteId))
 const availableMaps = computed(() => props.real ? (currentCatalog.value?.maps ?? []).map(id => ({ id, label: id })) : props.maps)
@@ -53,7 +55,9 @@ const robotNames = computed(() => Object.fromEntries(availableRobots.value.map(r
 const selectedTask = computed(() => visibleTasks.value.find(task => task.id === selectedId.value))
 const copying = computed(() => props.routeId.startsWith('copy:'))
 const editorTask = computed(() => visibleTasks.value.find(task => task.id === (copying.value ? props.routeId.slice(5) : props.routeId)) ?? null)
-const canEditRoute = computed(() => props.routeId === 'new' || Boolean(editorTask.value && (copying.value || !isInProgress(editorTask.value))))
+const waitingForRoute = computed(() => props.real && props.routeId !== 'new' && (!editorTask.value || editorTask.value.gosRoute)
+  && (!robot.store.routes.data || !robot.store.routeMaps.data))
+const canEditRoute = computed(() => props.routeId === 'new' || Boolean(!waitingForRoute.value && editorTask.value && (copying.value || !isInProgress(editorTask.value))))
 const runningTask = computed(() => tasks.value.find(task => task.status === 'running'))
 const onMap = computed(() => visibleTasks.value.filter(task => !mapFilter.value || task.mapId === mapFilter.value))
 const counts = computed(() => {
@@ -228,7 +232,7 @@ onBeforeUnmount(() => window.clearTimeout(timer))
     <section v-else-if="routeId" class="task-list" aria-labelledby="unavailable-route-title">
       <header class="task-list-header"><h3 id="unavailable-route-title">巡检路线</h3></header>
       <div class="task-empty">
-        <p>{{ editorTask ? '请结束当前任务后再编辑路线。' : '未找到要编辑的巡检任务。' }}</p>
+        <p>{{ waitingForRoute ? robot.error.value || '正在读取巡检路线和所属地图…' : editorTask ? '请结束当前任务后再编辑路线。' : '未找到要编辑的巡检任务。' }}</p>
         <button type="button" class="task-button" @click="emit('close-route')">返回任务列表</button>
       </div>
     </section>

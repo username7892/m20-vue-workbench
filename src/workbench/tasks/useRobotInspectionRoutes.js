@@ -117,5 +117,5 @@ export function useRobotInspectionRoutes(enabled, catalog, localTasks) {
     partiallySaved = null
   }
 
-  return { tasks, error, save, remove, reset }
+  return { store, tasks, error, save, remove, reset }
 }

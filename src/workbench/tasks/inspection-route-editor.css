@@ -23,6 +23,32 @@
 .route-editor-header h2 { font-size: clamp(1.3rem, 2vw, 1.8rem); line-height: 1.2; }
 .route-editor-form { display: flex; flex: 1; flex-direction: column; gap: 14px; }
 
+.route-dock-settings {
+  --ui-line: var(--line);
+  --ui-text: var(--text);
+  --ui-muted: var(--muted);
+  --ui-surface: var(--panel);
+  --ui-inset: var(--inset);
+  --ui-accent: var(--accent);
+  --ui-danger: var(--danger);
+  margin-bottom: 14px;
+  padding: 14px;
+}
+.route-dock-settings > h3 { margin: 0 0 5px; font-size: 1rem; }
+.route-dock-settings > p { margin: 0; color: var(--muted); font-size: .82rem; overflow-wrap: anywhere; }
+.route-dock-controls { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 400px), 1fr)); align-items: start; gap: 10px; margin-top: 10px; }
+.route-dock-controls :deep(.coordinate-card) { min-width: 0; margin: 0; overflow-wrap: anywhere; }
+.route-dock-controls :deep(button) {
+  padding: 4px 9px;
+  border: 1px solid var(--field-line);
+  border-radius: 6px;
+  background: var(--inset);
+  color: var(--text);
+}
+.route-dock-controls :deep(button:disabled) { opacity: .55; }
+.route-dock-controls :deep([data-testid='coordinate-manual']:not(:disabled)) { border-color: var(--accent-line); color: var(--accent); }
+.route-dock-controls :deep([data-testid='coordinate-distance']) { margin-inline-start: 6px; max-width: 5em; }
+
 .route-editor-basics {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

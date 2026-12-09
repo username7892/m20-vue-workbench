@@ -4,6 +4,8 @@ import { ArrowLeft, Crosshair, Plus, Save, Shield, Trash2 } from 'lucide-vue-nex
 import { mapContainsPoint } from '../map/generateScene.js'
 import { readMapGrid, readMapPointCloud } from '../../m20-console/readMapAssets'
 import { requestId } from '../../m20-console/api'
+import DockCoordinates from '../../m20-console/DockCoordinates.vue'
+import DockCalibration from '../../m20-console/DockCalibration.vue'
 import RouteMapPicker from './RouteMapPicker.vue'
 
 const props = defineProps({
@@ -32,6 +34,15 @@ const pointOptions = [
 const routeName = ref(task ? task.name + (props.copy ? '（副本）' : '') : '')
 const mapId = ref(task ? task.mapId ?? '' : props.activeMapId ?? '')
 const mapOption = computed(() => props.maps.find(map => map.id === mapId.value))
+const dockCoordinates = ref(null)
+const dockMapId = computed(() => {
+  const points = props.task?.gosRoute?.points ?? []
+  const endpoint = points.find(point => point.pointTask?.action === 'CHARGE') ?? points.at(-1)
+  return Number.isSafeInteger(endpoint?.mapId) && endpoint.mapId >= 0 ? endpoint.mapId : null
+})
+const showDockSettings = computed(() => props.real && !props.copy && dockMapId.value !== null)
+const dockMapReady = computed(() => props.catalogStatus === 'ready' && !!mapId.value
+  && mapId.value === props.task?.mapId && mapId.value === props.activeMapId)
 const robotRaster = shallowRef(null)
 const robotCloud = shallowRef(null)
 const rasterStatus = ref('loading')
@@ -267,6 +278,18 @@ function saveRoute() {
         <ArrowLeft :size="15" aria-hidden="true" />返回任务列表
       </button>
     </header>
+
+    <section v-if="showDockSettings" class="panel route-dock-settings" aria-label="回充接近点设置">
+      <h3>回充接近点</h3>
+      <p v-if="!dockMapReady" role="status">请使用此路线已保存的地图，并将它设为实机当前地图后再设置。</p>
+      <template v-else>
+        <p>{{ mapId }} · 同一地图的巡检路线共用此接近点。</p>
+        <div class="route-dock-controls">
+          <DockCoordinates ref="dockCoordinates" :map-id="dockMapId" :map-key="mapId" />
+          <DockCalibration :map-id="dockMapId" :map-key="mapId" @saved="dockCoordinates?.load()" />
+        </div>
+      </template>
+    </section>
 
     <form class="route-editor-form" novalidate @submit.prevent="saveRoute">
       <div class="panel route-editor-basics">
