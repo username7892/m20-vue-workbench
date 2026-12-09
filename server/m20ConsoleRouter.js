@@ -7,6 +7,7 @@ import { createM20OdometryStream } from './m20Odometry.js'
 import { m20NosSshArgs } from './m20NosSsh.js'
 import { createM20RouteMaps } from './m20RouteMaps.js'
 import { createM20TopicRecording } from './m20TopicRecording.js'
+import { createM20VideoRecording } from './m20VideoRecording.js'
 import { backendOrigin, createM20WorkspaceProxy, proxyRequest, requestPath } from './m20WorkspaceProxy.js'
 
 const routes = [
@@ -134,6 +135,7 @@ export function createM20ConsoleRouter(env = process.env) {
   router.get('/api/workbench/maps/:id/grid', createM20MapAsset(env, 'grid'))
   router.use('/api/workbench/route-maps', createM20RouteMaps(env, backend))
   router.use('/api/workbench/topic-recordings', createM20TopicRecording(env, backend))
+  router.use('/api/workbench/video-recordings', createM20VideoRecording(env))
   router.use('/api/m20', createM20WorkspaceProxy(backend?.href))
   router.use('/api/m20-detection', allowlistedProxy(detection, detectionScope, detectionRoutes, '检测源控制服务未配置'))
   router.use('/api', allowlistedProxy(backend, consoleScope, routes, 'M20 后端未配置'))

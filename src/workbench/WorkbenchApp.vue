@@ -17,6 +17,7 @@ import RobotPoseCard from './RobotPoseCard.vue'
 import RobotPowerCard from './RobotPowerCard.vue'
 import WorkbenchRobotStatus from './WorkbenchRobotStatus.vue'
 import WorkbenchTopicRecording from './WorkbenchTopicRecording.vue'
+import WorkbenchVideoRecording from './WorkbenchVideoRecording.vue'
 import OccupancyStage from './map/OccupancyStage.vue'
 import SceneCoordinates from './map/SceneCoordinates.vue'
 import { occupancyAppearance } from './map/mapAppearance.js'
@@ -722,7 +723,10 @@ function setLayer(id, checked) {
             :aria-pressed="(videoMonitor ? 'video' : shortcut) === item.id" @click="activateShortcut(item.id)">
             <component :is="item.icon" :size="16" :stroke-width="1.8" />{{ item.label }}
           </button>
-          <button class="toolbar-button" type="button" @click="navigateSection('m20')"><Bot :size="16" />M20 实机</button>
+          <div class="workbench-device-actions">
+            <button class="toolbar-button" type="button" @click="navigateSection('m20')"><Bot :size="16" />M20 实机</button>
+            <WorkbenchVideoRecording :visible="localWorkbench || videoMonitor" />
+          </div>
         </nav>
         <div v-if="localWorkbench" class="workbench-tools">
           <div class="view-switch" role="group" aria-label="地图模式">

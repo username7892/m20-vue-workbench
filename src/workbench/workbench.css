@@ -283,8 +283,10 @@ h1, h2, p { margin: 0; }
   border-bottom: 1px solid var(--line);
   background: var(--toolbar);
 }
-.workbench-shortcuts, .workbench-tools, .view-switch { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.workbench-shortcuts, .workbench-tools, .workbench-device-actions, .view-switch { display: flex; align-items: center; gap: 4px; min-width: 0; }
 .workbench-shortcuts, .view-switch { padding: 2px; border: 1px solid var(--line); border-radius: 6px; background: var(--inset); }
+.workbench-shortcuts { flex-wrap: wrap; }
+.workbench-device-actions { align-items: flex-start; }
 .toolbar-button { min-height: 28px; border-color: transparent; background: transparent; color: var(--muted); }
 .toolbar-button[aria-pressed=true] { background: var(--accent-fill); color: var(--accent); }
 .keyboard-switch { border-color: var(--field-line); background: var(--field); }
@@ -493,7 +495,6 @@ h1, h2, p { margin: 0; }
   .feature-rail:not(.rail-collapsed *) { box-shadow: 6px 0 24px #0005; }
   .robot-picker, .system-mode { display: none; }
   .workbench-bar { flex-wrap: wrap; justify-content: flex-start; }
-  .workbench-shortcuts { flex-wrap: wrap; }
   .metrics { grid-template-columns: repeat(2,minmax(0,1fr)); }
   .metric { min-height: 42px; }
   .map-state { display: none; }
