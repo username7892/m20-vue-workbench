@@ -5,6 +5,7 @@ import type { VideoProfiles, VideoRoute } from '../m20-console/videoProfiles'
 const sources = [
   { id: 'vendor:front', name: '前摄', aliases: ['raw:front', 'front'] },
   { id: 'vendor:rear', name: '后摄', aliases: ['raw:rear', 'rear'] },
+  { id: 'vendor:lowlight', name: '微光相机', aliases: [] },
   { id: 'detected:front', name: '前摄识别流', aliases: ['local-yolo:front', 'mjpeg:front'] },
   { id: 'detected:rear', name: '后摄识别流', aliases: ['local-yolo:rear', 'mjpeg:rear'] },
 ] as const
@@ -68,6 +69,7 @@ export function workbenchVideoDefaults(
   const inputs = {
     'vendor:front': findSource(catalog, 'vendor:front', 'raw:front'),
     'vendor:rear': findSource(catalog, 'vendor:rear', 'raw:rear'),
+    'vendor:lowlight': findSource(catalog, 'vendor:lowlight'),
     'detected:front': front,
     'detected:rear': rear,
   }
@@ -78,6 +80,10 @@ export function workbenchVideoDefaults(
     const playbackId = id === 'detected:front' && input?.group === 'detections' ? id : input?.id ?? id
     return { id, name, playbackId, url: input?.url ?? '', kind: input?.kind ?? 'frame', group: input?.group ?? 'video' }
   })
+}
+
+export function workbenchVideoDefaultUrl(source: WorkbenchVideoSource, route: VideoRoute): string {
+  return route === 'local' || source.id === 'vendor:lowlight' ? source.url : ''
 }
 
 export function resolveWorkbenchVideoSources(
@@ -94,7 +100,7 @@ export function resolveWorkbenchVideoSources(
       // playback separate from the Jetson's built-in unified preview control.
       return { ...source, ...setting, profileSourceId, playbackId: `manual:${source.id}` }
     }
-    return { ...source, url: route === 'local' ? source.url : '' }
+    return { ...source, url: workbenchVideoDefaultUrl(source, route) }
   })
 }
 

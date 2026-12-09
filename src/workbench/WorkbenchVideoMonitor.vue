@@ -9,6 +9,7 @@ import { emptyProfiles, readProfiles, saveProfiles, validateMediaUrl } from '../
 import type { MediaSetting, VideoProfiles, VideoRoute } from '../m20-console/videoProfiles'
 import { readVideoWall, saveVideoWall, type WindowCount } from '../m20-console/videoWall'
 import { canonicalVideoSourceId, resolveWorkbenchVideoSources, workbenchPlaybackSource, workbenchVideoDefaults,
+  workbenchVideoDefaultUrl,
   type WorkbenchVideoSource } from './workbenchVideoSources'
 
 const restored = readProfiles()
@@ -64,9 +65,9 @@ const sourceNotice = computed(() => {
 })
 
 function stale(source?: WorkbenchVideoSource) {
-  if (!source || route.value !== 'local' || source.profileSourceId) return false
+  if (!source?.url || source.profileSourceId) return false
   if (source.group === 'detections') return detections.stale
-  return source.group === 'video' && Boolean(source.url) && video.stale
+  return source.group === 'video' && video.stale
 }
 
 function persistWall() {
@@ -103,8 +104,10 @@ const currentSetting = computed(() => {
   const source = settingsSource.value
   return source ? draft.value[draftRoute.value][source.profileSourceId ?? source.id] : undefined
 })
-const defaultAddress = computed(() => draftRoute.value === 'local'
-  ? defaults.value.find(source => source.id === draftSourceId.value)?.url || '' : '')
+const defaultAddress = computed(() => {
+  const source = defaults.value.find(item => item.id === draftSourceId.value)
+  return source ? workbenchVideoDefaultUrl(source, draftRoute.value) : ''
+})
 
 function updateSetting(partial: Partial<MediaSetting>) {
   if (!settingsSource.value) return
@@ -239,7 +242,7 @@ function saveSettings() {
           <span>播放地址</span>
           <input v-model="draftUrl" data-testid="video-address" type="text" autocomplete="off" spellcheck="false"
             :disabled="!settingsSource" :placeholder="defaultAddress || 'https://media.example/player'">
-          <small>{{ draftRoute === 'local' ? '留空使用此线路的默认地址。' : '留空停用此服务器视频源。' }}</small>
+          <small>{{ draftRoute === 'local' || defaultAddress ? '留空使用此线路的默认地址。' : '留空停用此服务器视频源。' }}</small>
         </label>
         <p v-if="formError" class="monitor-message monitor-error" role="alert">{{ formError }}</p>
         <div class="monitor-form-actions">

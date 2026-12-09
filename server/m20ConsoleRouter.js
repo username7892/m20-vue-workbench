@@ -92,8 +92,29 @@ function allowlistedProxy(upstream, scope, allowedPaths, unconfigured) {
 export function createM20ConsoleRouter(env = process.env) {
   const backend = backendOrigin(env.M20_BACKEND_URL || env.VITE_API_TARGET)
   const detection = backendOrigin(env.M20_DETECTION_URL, 'M20_DETECTION_URL')
+  const lowlightMedia = backendOrigin(env.M20_LOWLIGHT_WEBRTC_ORIGIN, 'M20_LOWLIGHT_WEBRTC_ORIGIN')
   const router = express.Router({ caseSensitive: true })
   router.use('/api', requireSameOriginMutation)
+  if (lowlightMedia) {
+    const lowlight = {
+      id: 'lowlight',
+      name: '微光相机',
+      playerUrl: new URL('/camera-lowlight', lowlightMedia).href,
+    }
+    router.get('/api/system/video', async (req, res) => {
+      if (!backend) return res.json({ enabled: true, cameras: [lowlight] })
+      let video
+      try {
+        const response = await fetch(new URL('/api/system/video', backend), { signal: AbortSignal.timeout(5000) })
+        if (!response.ok) return failure(res, response.status, '设备视频源暂不可用')
+        video = await response.json()
+      } catch {
+        return failure(res, 502, '设备视频源暂不可用')
+      }
+      const cameras = video?.enabled && Array.isArray(video.cameras) ? video.cameras : []
+      return res.json({ ...video, enabled: true, cameras: [...cameras.filter(camera => camera.id !== lowlight.id), lowlight] })
+    })
+  }
   router.get('/api/workbench/odom', createM20OdometryStream(env))
   router.get('/api/workbench/scan', createM20LiveScanStream(env))
   const nos = m20NosSshArgs(env)

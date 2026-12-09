@@ -18,6 +18,7 @@ services:
       PORT: ${M20_WORKBENCH_PORT:-5178}
       M20_LISTEN_HOST: ${M20_LISTEN_HOST:?Set the GOS LAN IP}
       M20_BACKEND_URL: ${M20_BACKEND_URL:-http://127.0.0.1:8080}
+      M20_LOWLIGHT_WEBRTC_ORIGIN: ${M20_LOWLIGHT_WEBRTC_ORIGIN:-}
       M20_ODOM_SSH_HOST: ${M20_ODOM_SSH_HOST:?Set the NOS SSH destination}
       M20_ODOM_SSH_IDENTITY_FILE: /run/m20-ssh/identity
       M20_ODOM_SSH_KNOWN_HOSTS: /run/m20-ssh/known_hosts

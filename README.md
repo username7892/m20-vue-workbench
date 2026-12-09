@@ -69,6 +69,8 @@ UID 和 GID 使用 GOS 上运行服务的账号。数据根目录需要包含 `r
 
 巡检话题录制默认使用数据根目录下的 `topic-recordings/`。如果 GOS 有独立数据分区，可通过 `M20_RECORDINGS_DIRECTORY` 指定该分区上的目录。部署前创建目录并给运行账号写权限。下载包解压后，`bag/` 内包含 ROS 2 SQLite3 数据库和 `metadata.yaml`。回放 RTK 话题时加载设备使用的 `fibocom_msgs` 消息包。
 
+接入微光相机时，在 GOS 的 MediaMTX 中配置 `camera-lowlight` 路径，并在 `gos.env` 中设置 `M20_LOWLIGHT_WEBRTC_ORIGIN=http://172.20.21.2:8889`。GOS 地址变化时把此变量也更新为浏览器能访问的新地址。
+
 在发布目录运行 `docker compose --env-file /path/to/gos.env up -d --build`。打开 [GOS 巡检工作台](http://172.20.21.2:5178/inspection)。实机建图还使用 GOS 网关的命名建图命令和 106 上既有的命名建图授权。
 
 ### GOS 更换 IP 后更新工作台
