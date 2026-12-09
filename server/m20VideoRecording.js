@@ -10,9 +10,13 @@ const pack = promisify(execFile)
 const endpoint = '/api/workbench/video-recordings'
 const idPattern = /^[a-z0-9]+-[a-f0-9-]{36}$/
 const cameras = [
-  { path: '/camera-lowlight', file: 'lowlight.mp4', name: '微光相机' },
-  { path: '/camera-front', file: 'front.mp4', name: '前摄' },
+  { id: 'lowlight', name: '微光相机', default: true, path: '/camera-lowlight', file: 'lowlight.mp4' },
+  { id: 'front', name: '前摄', default: true, path: '/camera-front', file: 'front.mp4' },
+  { id: 'rear', name: '后摄', default: false, path: '/camera-rear', file: 'rear.mp4' },
 ]
+const streams = cameras.map(({ id, name, default: selected }) => ({ id, name, default: selected }))
+const defaultStreamIds = streams.filter(stream => stream.default).map(stream => stream.id)
+const cameraById = new Map(cameras.map(camera => [camera.id, camera]))
 const reserveBytes = 128 * 1024 * 1024
 const timeFormat = new Intl.DateTimeFormat('sv-SE', {
   timeZone: 'Asia/Shanghai', dateStyle: 'short', timeStyle: 'medium',
@@ -29,7 +33,11 @@ function rtspOrigin(value) {
 }
 
 const activeState = job => ['starting', 'recording', 'finalizing'].includes(job?.state)
-const filenames = cameras.map(camera => camera.file)
+
+function validStreamIds(ids) {
+  return Array.isArray(ids) && ids.length > 0 && ids.length <= cameras.length &&
+    new Set(ids).size === ids.length && ids.every(id => cameraById.has(id))
+}
 
 function captureCamera(origin, directory, camera, spawnProcess, progress, exited) {
   const child = spawnProcess('ffmpeg', [
@@ -84,7 +92,7 @@ export function createM20VideoRecording(env, {
   const stateFile = id => join(directory(id), 'state.json')
   const archive = id => join(directory(id), 'video.tar.gz')
   const temporaryArchive = id => archive(id) + '.tmp'
-  const respond = (res, status = 200) => res.status(status).set('Cache-Control', 'no-store').json({ available, recording: latest })
+  const respond = (res, status = 200) => res.status(status).set('Cache-Control', 'no-store').json({ available, streams, recording: latest })
   const fail = (res, status, error) => res.status(status).json({ error })
 
   function stateWithArchive(job) {
@@ -108,8 +116,8 @@ export function createM20VideoRecording(env, {
     return bavail * bsize
   }
 
-  async function cleanFiles(id, preserveSources = false) {
-    const files = preserveSources ? [] : filenames.map(name => join(directory(id), name))
+  async function cleanFiles({ id, streamIds }, preserveSources = false) {
+    const files = preserveSources ? [] : streamIds.map(streamId => join(directory(id), cameraById.get(streamId).file))
     await Promise.all([...files, temporaryArchive(id)]
       .map(file => rm(file, { force: true }).catch(() => {})))
   }
@@ -123,7 +131,10 @@ export function createM20VideoRecording(env, {
   async function readJob(id) {
     try {
       const job = JSON.parse(await readFile(stateFile(id), 'utf8'))
-      if (job?.id === id && Number.isSafeInteger(job.startedAt) && job.startedAt > 0 && job.startedAt <= 8.64e15) return job
+      if (job?.id === id && Number.isSafeInteger(job.startedAt) && job.startedAt > 0 && job.startedAt <= 8.64e15) {
+        const { streamIds = defaultStreamIds } = job
+        if (validStreamIds(streamIds)) return { ...job, streamIds }
+      }
     } catch (error) {
       if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error
     }
@@ -141,14 +152,14 @@ export function createM20VideoRecording(env, {
         if (!job) continue
         if (await size(archive(job.id))) {
           latest = stateWithArchive(job)
-          await cleanFiles(job.id)
+          await cleanFiles(job)
         } else if (job.state === 'error') {
           latest = job
         } else {
           const preserveSources = job.state === 'finalizing'
-          const error = preserveSources ? '视频打包中断，已将两路 MP4 保留在 GOS' : '录像中断，未生成完整的双路视频包'
+          const error = preserveSources ? '视频打包中断，录制的 MP4 已保留在 GOS' : '录像中断，未生成完整的视频包'
           latest = { ...job, state: 'error', error }
-          await cleanFiles(job.id, preserveSources)
+          await cleanFiles(job, preserveSources)
         }
         break
       }
@@ -157,12 +168,12 @@ export function createM20VideoRecording(env, {
   }
 
   async function finish(session) {
-    const { job, channels } = session
+    const { job, channels, filenames } = session
     let result, preserveSources = false
     try {
       const sizes = await Promise.all(filenames.map(file => size(join(directory(job.id), file))))
       if (!channels.every(channel => channel.succeeded) || sizes.some(bytes => bytes === 0)) {
-        throw new Error(session.warning || '没有收到两路完整画面，未生成视频包')
+        throw new Error(session.warning || '所选视频源中有画面未成功录制，未生成视频包')
       }
       preserveSources = true
       if (session.warning) job.warning = session.warning
@@ -176,9 +187,9 @@ export function createM20VideoRecording(env, {
       result = stateWithArchive(job)
     } catch (error) {
       const message = error.code ? 'GOS 无法完成视频打包' : error.message
-      result = { ...job, state: 'error', error: preserveSources ? `${message}，已将两路 MP4 保留在 GOS` : message }
+      result = { ...job, state: 'error', error: preserveSources ? `${message}，录制的 MP4 已保留在 GOS` : message }
     }
-    await cleanFiles(job.id, preserveSources)
+    await cleanFiles(job, preserveSources)
     await save(result).catch(() => {})
     latest = result
     capture = null
@@ -199,7 +210,7 @@ export function createM20VideoRecording(env, {
 
   async function monitor(session) {
     if (!capturing(session)) return
-    const { job, channels } = session
+    const { job, channels, filenames } = session
     const waiting = job.state === 'starting'
     const now = performance.now()
     if (waiting && now - session.requestedAt >= startupTimeout) {
@@ -228,8 +239,11 @@ export function createM20VideoRecording(env, {
     respond(res)
   })
 
-  router.post('/start', async (_req, res) => {
+  router.post('/start', express.json({ limit: '1kb' }), async (req, res) => {
     if (!available) return fail(res, 503, 'GOS 视频录制未配置')
+    const { streamIds = defaultStreamIds } = req.body ?? {}
+    if (Array.isArray(req.body) || !validStreamIds(streamIds)) return fail(res, 400, '请选择有效且不重复的录像视频源')
+    const selected = streamIds.map(id => cameraById.get(id))
     await load()
     if (starting || capture || activeState(latest)) return fail(res, 409, '已有视频录制正在进行')
     starting = true
@@ -237,11 +251,11 @@ export function createM20VideoRecording(env, {
       if (await diskFreeBytes() <= 2 * reserveBytes) return fail(res, 507, 'GOS 剩余空间不足，无法开始录像')
       const startedAt = Date.now()
       const id = `${startedAt.toString(36)}-${randomUUID()}`
-      const job = { id, state: 'starting', startedAt }
+      const job = { id, state: 'starting', startedAt, streamIds }
       await mkdir(directory(id), { mode: 0o750 })
       await save(job)
       latest = job
-      const session = { job, channels: [], requestedAt: performance.now() }
+      const session = { job, channels: [], filenames: selected.map(camera => camera.file), requestedAt: performance.now() }
       capture = session
       const progress = () => {
         if (job.state === 'starting' && session.channels.every(channel => channel.frames > 0)) job.state = 'recording'
@@ -251,7 +265,7 @@ export function createM20VideoRecording(env, {
         if (session.channels.every(channel => channel.closed)) void finish(session)
       }
       try {
-        for (const camera of cameras) {
+        for (const camera of selected) {
           session.channels.push(captureCamera(origin, directory(id), camera, spawnProcess, progress, exited))
         }
         session.timer = setInterval(() => void monitor(session), 1000).unref()

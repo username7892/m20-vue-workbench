@@ -71,7 +71,7 @@ UID 和 GID 使用 GOS 上运行服务的账号。数据根目录需要包含 `r
 
 接入微光相机时，在 GOS 的 MediaMTX 中配置 `camera-lowlight` 路径，并在 `gos.env` 中设置 `M20_LOWLIGHT_WEBRTC_ORIGIN=http://172.20.21.2:8889`。GOS 地址变化时把此变量也更新为浏览器能访问的新地址。
 
-启用双路录像时，在 `gos.env` 中设置 `M20_VIDEO_RECORDING_RTSP_ORIGIN=rtsp://127.0.0.1:8555`。工作台从同一台 GOS 上的 MediaMTX 拉取 `camera-lowlight` 和 `camera-front`。录像保存在话题录制数据盘的 `videos/` 子目录，结束后可下载含两路 MP4 的压缩包。
+启用视频录制时，在 `gos.env` 中设置 `M20_VIDEO_RECORDING_RTSP_ORIGIN=rtsp://127.0.0.1:8555`。工作台从同一台 GOS 上的 MediaMTX 拉取选中的相机。可选路径为 `camera-front`、`camera-lowlight` 和 `camera-rear`，默认录制前摄和微光相机。录像保存在话题录制数据盘的 `videos/` 子目录，结束后可下载包含各路 MP4 的压缩包。
 
 在发布目录运行 `docker compose --env-file /path/to/gos.env up -d --build`。打开 [GOS 巡检工作台](http://172.20.21.2:5178/inspection)。实机建图还使用 GOS 网关的命名建图命令和 106 上既有的命名建图授权。
 

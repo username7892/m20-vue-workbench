@@ -5,45 +5,72 @@ import { HttpError, request } from '../m20-console/api'
 import { createPoller } from '../m20-console/polling'
 
 type Action = 'start' | 'stop'
+interface Stream { id: string; name: string; default: boolean }
 interface Recording {
   id: string
   state: 'starting' | 'recording' | 'finalizing' | 'ready' | 'error'
+  streamIds: string[]
   downloadName?: string
   downloadUrl?: string
   error?: string
   warning?: string
 }
-interface Status { available: boolean; recording: Recording | null }
+interface Status { available: boolean; streams: Stream[]; recording: Recording | null }
 
 const props = defineProps<{ visible: boolean }>()
 const endpoint = '/api/workbench/video-recordings'
 const downloadKey = 'm20-video-recording-download'
+const selectionKey = 'm20-video-recording-streams'
 const controller = new AbortController()
 const status = shallowRef<Status | null>(null)
 const operation = ref<Action | null>(null)
 const readError = ref('')
 const actionError = ref('')
+const preferred = ref<string[] | null>(null)
+try {
+  const stored: unknown = JSON.parse(sessionStorage.getItem(selectionKey) ?? 'null')
+  if (Array.isArray(stored) && stored.every(id => typeof id === 'string')) preferred.value = stored
+} catch { /* Use the server's defaults. */ }
 let version = 0
 let downloadId = ''
 try { downloadId = sessionStorage.getItem(downloadKey) ?? '' } catch { /* Stay within this page. */ }
 
 const recording = computed(() => status.value?.recording)
+const streams = computed(() => status.value?.streams ?? [])
+const selected = computed(() => streams.value.filter(stream => preferred.value?.includes(stream.id) ?? stream.default).map(stream => stream.id))
 const recordingNow = computed(() => recording.value?.state === 'recording')
 const starting = computed(() => operation.value === 'start' || recording.value?.state === 'starting')
 const finalizing = computed(() => operation.value === 'stop' || recording.value?.state === 'finalizing')
 const canStop = computed(() => recordingNow.value || recording.value?.state === 'starting')
+const activeJob = computed(() => canStop.value || recording.value?.state === 'finalizing')
+const locked = computed(() => Boolean(operation.value) || activeJob.value)
+const checkedStreams = computed({
+  get: () => activeJob.value ? recording.value?.streamIds ?? selected.value : selected.value,
+  set(ids: string[]) {
+    if (locked.value) return
+    preferred.value = ids
+    try { sessionStorage.setItem(selectionKey, JSON.stringify(ids)) } catch { /* Stay within this page. */ }
+  },
+})
 const buttonText = computed(() => {
   if (finalizing.value) return '正在打包…'
   if (operation.value === 'start') return '连接相机…'
   if (recordingNow.value) return '结束录像'
   return starting.value ? '取消启动' : '录视频'
 })
-const buttonHint = computed(() => recordingNow.value ? '结束录像并下载压缩包'
-  : starting.value ? '正在连接微光相机和前摄' : '同时录制微光相机和前摄')
 const canOperate = computed(() => Boolean(status.value?.available && !operation.value && !finalizing.value
-  && (canStop.value || !readError.value)))
+  && (canStop.value || (!readError.value && selected.value.length > 0))))
 const downloadHref = computed(() => recordingLink(recording.value))
 const errorMessage = computed(() => actionError.value || readError.value || recording.value?.error)
+const stateMessage = computed(() => {
+  if (starting.value) return '正在连接所选相机'
+  if (finalizing.value) return '正在打包录制视频'
+  if (recordingNow.value) return '录制中'
+  if (!status.value) return '正在读取录像状态'
+  if (!status.value.available) return 'GOS 录像服务未配置'
+  if (!selected.value.length) return '请至少选择一路视频'
+  return downloadHref.value ? '录像压缩包已就绪' : ''
+})
 
 function recordingLink(recording?: Recording | null) {
   if (recording?.state !== 'ready' || !recording.downloadUrl?.startsWith(endpoint + '/')) return ''
@@ -101,10 +128,11 @@ async function operate() {
   version++
   if (action === 'stop' && job) rememberDownload(job.id)
   try {
+    const payload = action === 'stop' ? { id: job?.id } : { streamIds: selected.value }
     const data = await request<Status>(`${endpoint}/${action}`, {
       method: 'POST',
       signal: controller.signal,
-      ...(action === 'stop' && job ? { body: JSON.stringify({ id: job.id }) } : {}),
+      body: JSON.stringify(payload),
     })
     if (!data) throw new Error('录像请求未返回状态，正在重新读取')
     if (!controller.signal.aborted) accept(data)
@@ -128,36 +156,43 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div v-show="visible" class="video-recording" role="group" aria-label="双路视频录像" data-testid="video-recording">
+  <section v-show="visible" class="video-recording" aria-labelledby="video-recording-heading" data-testid="video-recording">
+    <h3 id="video-recording-heading">视频录制</h3>
+    <fieldset v-if="status?.available && streams.length" :disabled="locked" class="video-recording-streams">
+      <legend>选择视频源</legend>
+      <label v-for="stream in streams" :key="stream.id">
+        <input v-model="checkedStreams" type="checkbox" :value="stream.id">
+        {{ stream.name }}
+      </label>
+    </fieldset>
     <div class="video-recording-actions">
-      <button type="button" class="toolbar-button video-recording-toggle" data-testid="video-recording-toggle"
-        :class="{ 'video-recording-active': recordingNow }" :disabled="!canOperate"
-        :title="buttonHint" @click="operate">
+      <button type="button" class="button" data-testid="video-recording-toggle"
+        :class="recordingNow ? 'video-recording-active' : 'button-accent'" :disabled="!canOperate" @click="operate">
         <Square v-if="recordingNow" :size="13" fill="currentColor" aria-hidden="true" />
         <Video v-else :size="16" :stroke-width="1.8" aria-hidden="true" />
         {{ buttonText }}
       </button>
-      <a v-if="downloadHref" class="toolbar-button video-recording-download" data-testid="video-recording-download"
+      <a v-if="downloadHref" class="button video-recording-download" data-testid="video-recording-download"
         :href="downloadHref" :download="recording?.downloadName ?? ''" aria-label="重新下载录像压缩包">
-        <Download :size="15" :stroke-width="1.8" aria-hidden="true" />下载
+        <Download :size="15" :stroke-width="1.8" aria-hidden="true" />下载录制包
       </a>
     </div>
-    <span class="video-recording-status" role="status" aria-atomic="true">
-      {{ starting ? '正在连接微光相机和前摄' : finalizing ? '正在打包两路视频' : recordingNow ? '正在录制微光相机和前摄' : downloadHref ? '录像压缩包已就绪' : '' }}
-    </span>
+    <p v-if="stateMessage && !errorMessage" class="video-recording-message" role="status">{{ stateMessage }}</p>
     <p v-if="errorMessage" class="video-recording-message video-recording-error" role="alert">{{ errorMessage }}</p>
-    <p v-else-if="status?.available === false" class="video-recording-message">GOS 录像服务未配置</p>
     <p v-else-if="recording?.warning" class="video-recording-message" role="status">{{ recording.warning }}</p>
-  </div>
+  </section>
 </template>
 
 <style scoped>
-.video-recording { display: grid; gap: 2px; min-width: 0; }
-.video-recording-actions { display: flex; align-items: center; gap: 3px; }
-.video-recording-toggle { border-color: var(--line); }
-.video-recording-toggle.video-recording-active { color: var(--danger); border-color: var(--danger-line); background: var(--danger-surface); }
+.video-recording { display: grid; gap: 7px; min-width: 0; padding: 8px; border: 1px solid var(--line); border-radius: 7px; }
+.video-recording h3 { margin: 0; font-size: 13px; }
+.video-recording-streams { display: flex; flex-wrap: wrap; gap: 4px 10px; min-width: 0; padding: 0; margin: 0; border: 0; }
+.video-recording-streams legend { margin-bottom: 4px; color: var(--muted); font-size: 12px; }
+.video-recording-streams label { display: inline-flex; align-items: center; gap: 5px; min-height: 26px; font-size: 12px; }
+.video-recording-streams input { margin: 0; }
+.video-recording-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.video-recording-active { color: var(--danger); border-color: var(--danger-line); background: var(--danger-surface); }
 .video-recording-download { color: var(--accent); text-decoration: none; }
-.video-recording-message { max-width: clamp(130px, 24vw, 280px); color: var(--muted); font-size: .71rem; overflow-wrap: anywhere; }
+.video-recording-message { color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
 .video-recording-error { color: var(--danger); }
-.video-recording-status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 </style>

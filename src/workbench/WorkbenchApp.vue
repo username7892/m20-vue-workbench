@@ -89,6 +89,7 @@ const systemAppearance = ref(systemColorScheme.matches ? 'dark' : 'light')
 const appearance = computed(() => appearancePreference.value === 'system' ? systemAppearance.value : appearancePreference.value)
 const activeSection = ref(sectionFromLocation())
 const realWorkbench = computed(() => activeSection.value === 'workbench')
+const videoRecordingDestination = ref(null)
 const odometry = useWorkbenchOdometry(realWorkbench)
 const realRobot = ref(null)
 const liveDeck = ref(null)
@@ -723,10 +724,7 @@ function setLayer(id, checked) {
             :aria-pressed="(videoMonitor ? 'video' : shortcut) === item.id" @click="activateShortcut(item.id)">
             <component :is="item.icon" :size="16" :stroke-width="1.8" />{{ item.label }}
           </button>
-          <div class="workbench-device-actions">
-            <button class="toolbar-button" type="button" @click="navigateSection('m20')"><Bot :size="16" />M20 实机</button>
-            <WorkbenchVideoRecording :visible="localWorkbench || videoMonitor" />
-          </div>
+          <button class="toolbar-button" type="button" @click="navigateSection('m20')"><Bot :size="16" />M20 实机</button>
         </nav>
         <div v-if="localWorkbench" class="workbench-tools">
           <div class="view-switch" role="group" aria-label="地图模式">
@@ -838,6 +836,7 @@ function setLayer(id, checked) {
             </template>
             <template #topic-recording>
               <WorkbenchTopicRecording :task="livePatrol?.active" />
+              <div ref="videoRecordingDestination"></div>
             </template>
           </ControlDeck>
           <WorkbenchRobotStatus v-if="realWorkbench" :odometry="odometry" @telemetry="realRobot = $event" />
@@ -872,6 +871,10 @@ function setLayer(id, checked) {
           </div>
         </aside>
       </div>
+
+      <Teleport :to="videoRecordingDestination" :disabled="!videoRecordingDestination">
+        <WorkbenchVideoRecording :visible="realWorkbench && Boolean(videoRecordingDestination)" />
+      </Teleport>
 
       <div v-if="currentPageTabs || currentLegacyLinks" class="business-navigation">
         <nav v-if="currentPageTabs" class="view-switch" aria-label="栏目视图">
