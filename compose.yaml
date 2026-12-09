@@ -22,6 +22,7 @@ services:
       M20_ODOM_SSH_IDENTITY_FILE: /run/m20-ssh/identity
       M20_ODOM_SSH_KNOWN_HOSTS: /run/m20-ssh/known_hosts
       M20_ROUTE_MAPS_DIRECTORY: /app/.m20-route-maps
+      M20_RECORDINGS_DIRECTORY: /app/topic-recordings
     volumes:
       - type: bind
         source: ${M20_NOS_SSH_KEY:?Set the GOS SSH identity path}
@@ -46,4 +47,8 @@ services:
         source: ${M20_DATA_DIRECTORY}/pose-demo
         target: /app/dist/pose-demo
         read_only: true
+        bind: { create_host_path: false }
+      - type: bind
+        source: ${M20_RECORDINGS_DIRECTORY:-${M20_DATA_DIRECTORY}/topic-recordings}
+        target: /app/topic-recordings
         bind: { create_host_path: false }

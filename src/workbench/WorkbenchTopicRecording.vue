@@ -1,0 +1,161 @@
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, ref, shallowRef } from 'vue'
+import { request } from '../m20-console/api'
+import { createPoller } from '../m20-console/polling'
+import type { Task } from '../m20-console/types'
+
+interface TopicOption { id: string; label: string; name: string; source: string; default?: boolean }
+interface Recording {
+  id: string; state: 'starting' | 'recording' | 'stopping' | 'packing' | 'ready' | 'error'
+  topics: TopicOption[]; counts: number[]; bytes: number; error: string
+}
+interface Status { available: boolean; topics: TopicOption[]; recording: Recording | null }
+
+const props = defineProps<{ task?: Task | null }>()
+const endpoint = '/api/workbench/topic-recordings'
+const downloadKey = 'm20-topic-recording-download'
+const status = shallowRef<Status | null>(null)
+const selected = ref<string[] | null>(null)
+const extraTopics = shallowRef<TopicOption[] | null>(null)
+const topicFilter = ref('')
+const readingTopics = ref(false)
+const catalogError = ref('')
+const pending = ref(false)
+const error = ref('')
+const readError = ref('')
+let version = 0
+let downloadId = ''
+try { downloadId = sessionStorage.getItem(downloadKey) ?? '' } catch { /* Stay within this page. */ }
+
+const recording = computed(() => status.value?.recording)
+const matchingTopics = computed(() => extraTopics.value?.filter(topic => topic.name.toLowerCase().includes(topicFilter.value.trim().toLowerCase())) ?? [])
+const ongoing = computed(() => ['starting', 'recording', 'stopping', 'packing'].includes(recording.value?.state ?? ''))
+const canStart = computed(() => props.task?.status === 'RUNNING' && status.value?.available && !readError.value && !ongoing.value && !!selected.value?.length)
+const states = { starting: '连接 ROS 话题…', recording: '录制中', stopping: '正在停止…', packing: '正在压缩…', ready: '录制包已生成', error: '录制未完成' }
+const href = (id: string) => `${endpoint}/${encodeURIComponent(id)}/download`
+const formatSize = (bytes: number) => `${(bytes / 1e6).toFixed(1)} MB`
+
+function rememberDownload(id: string) {
+  downloadId = id
+  try { sessionStorage.setItem(downloadKey, id) } catch { /* Stay within this page. */ }
+}
+
+async function readTopics() {
+  readingTopics.value = true
+  catalogError.value = ''
+  try {
+    const topics = await request<TopicOption[]>(`${endpoint}/topics`, {}, 15000)
+    if (!topics) throw new Error('106 话题列表为空')
+    extraTopics.value = topics
+    const available = new Set([...(status.value?.topics ?? []), ...topics].map(topic => topic.id))
+    if (selected.value) selected.value = selected.value.filter(id => available.has(id))
+  } catch (reason) { catalogError.value = (reason as Error).message }
+  finally { readingTopics.value = false }
+}
+
+async function refresh() {
+  const requestVersion = version
+  try {
+    const data = await request<Status>(endpoint)
+    if (!data || requestVersion !== version) return
+    status.value = data
+    readError.value = ''
+    if (selected.value === null) selected.value = data.topics.filter(topic => topic.default).map(topic => topic.id)
+    const finished = data.recording
+    if (finished?.id === downloadId && finished.state === 'ready') {
+      rememberDownload('')
+      const link = document.createElement('a')
+      link.href = href(finished.id)
+      link.download = ''
+      link.click()
+    }
+  } catch (reason) { if (requestVersion === version) readError.value = (reason as Error).message }
+}
+
+async function operate(action: 'start' | 'stop') {
+  if (pending.value) return
+  const task = props.task
+  const current = recording.value
+  if (action === 'start' && (!canStart.value || !task)) return
+  if (action === 'stop' && !current) return
+  pending.value = true
+  error.value = ''
+  version++
+  try {
+    if (action === 'stop') rememberDownload(current!.id)
+    const job = await request<Recording>(action === 'start' ? `${endpoint}/start` : `${endpoint}/${encodeURIComponent(current!.id)}/stop`, {
+      method: 'POST',
+      ...(action === 'start' ? { body: JSON.stringify({ taskId: task!.id, topics: selected.value }) } : {}),
+    })
+    if (job && status.value) {
+      status.value = { ...status.value, recording: job }
+      if (action === 'start') rememberDownload(job.id)
+    }
+  } catch (reason) { error.value = (reason as Error).message }
+  finally {
+    pending.value = false
+    version++
+    void refresh()
+  }
+}
+
+const poller = createPoller(refresh, 1800)
+onMounted(poller.start)
+onUnmounted(() => { version++; poller.stop() })
+</script>
+
+<template>
+  <section class="recording-panel" aria-label="巡检话题录制">
+    <h3>巡检话题录制</h3>
+    <fieldset v-if="status?.available" :disabled="ongoing || pending">
+      <legend>选择 topic</legend>
+      <label v-for="topic in status.topics" :key="topic.id">
+        <input v-model="selected" type="checkbox" :value="topic.id">
+        <span>{{ topic.label }} <small>{{ topic.source }}</small></span>
+      </label>
+      <details @toggle="($event.target as HTMLDetailsElement).open && !extraTopics && !readingTopics && readTopics()">
+        <summary>更多 ROS 话题</summary>
+        <button type="button" class="button" :disabled="readingTopics" @click="readTopics">刷新话题</button>
+        <p v-if="readingTopics" role="status">正在读取 106 上发布的话题</p>
+        <p v-else-if="catalogError" role="alert">{{ catalogError }}</p>
+        <p v-else-if="extraTopics?.length === 0">没有发现其他可录制的话题</p>
+        <template v-if="extraTopics?.length">
+          <input v-model="topicFilter" type="search" aria-label="搜索 ROS 话题" placeholder="搜索话题名称">
+          <p v-if="!matchingTopics.length">没有匹配的话题</p>
+          <div v-else class="recording-topic-list">
+            <label v-for="topic in matchingTopics" :key="topic.id">
+              <input v-model="selected" type="checkbox" :value="topic.id">
+              <small>{{ topic.name }}</small>
+            </label>
+          </div>
+        </template>
+      </details>
+    </fieldset>
+    <p v-if="!status" role="status">正在读取录制状态</p>
+    <p v-else-if="!status.available" role="status">GOS 录制服务未配置</p>
+    <p v-else-if="!ongoing && task?.status !== 'RUNNING'" role="status">巡检开始运行后可以录制</p>
+    <div class="recording-actions">
+      <button v-if="ongoing" type="button" class="button" :disabled="pending || !['starting','recording'].includes(recording?.state ?? '')" @click="operate('stop')">停止并下载</button>
+      <button v-else-if="status?.available" type="button" class="button button-accent" :disabled="pending || !canStart" @click="operate('start')">开始录制</button>
+      <a v-if="recording?.state === 'ready'" class="button" :href="href(recording.id)" download>下载录制包</a>
+    </div>
+    <p v-if="recording" role="status">{{ states[recording.state] }} · {{ formatSize(recording.bytes) }}</p>
+    <small v-if="recording">{{ recording.topics.map((topic, index) => `${topic.label} ${recording?.counts[index] ?? 0} 条`).join(' · ') }}</small>
+    <p v-if="error || readError || recording?.error" role="alert">{{ error || readError || recording?.error }}</p>
+  </section>
+</template>
+
+<style scoped>
+.recording-panel { display: grid; gap: 7px; padding: 8px; border: 1px solid var(--line); border-radius: 7px; }
+.recording-panel h3, .recording-panel p { margin: 0; }
+.recording-panel h3 { font-size: 13px; }
+.recording-panel p, .recording-panel small { font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
+fieldset { min-width: 0; padding: 0; margin: 0; border: 0; }
+legend { margin-bottom: 4px; font-size: 12px; color: var(--muted); }
+.recording-panel label { display: flex; align-items: center; gap: 6px; min-height: 26px; }
+.recording-panel input { flex: none; }
+.recording-panel summary { cursor: pointer; font-size: 12px; }
+.recording-panel input[type="search"] { width: 100%; margin: 4px 0; }
+.recording-topic-list { max-height: 160px; overflow: auto; }
+.recording-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+</style>

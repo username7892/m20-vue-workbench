@@ -16,6 +16,7 @@ import RobotConnectionCard from './RobotConnectionCard.vue'
 import RobotPoseCard from './RobotPoseCard.vue'
 import RobotPowerCard from './RobotPowerCard.vue'
 import WorkbenchRobotStatus from './WorkbenchRobotStatus.vue'
+import WorkbenchTopicRecording from './WorkbenchTopicRecording.vue'
 import OccupancyStage from './map/OccupancyStage.vue'
 import SceneCoordinates from './map/SceneCoordinates.vue'
 import { occupancyAppearance } from './map/mapAppearance.js'
@@ -823,6 +824,9 @@ function setLayer(id, checked) {
             <template #current-map>
               <CurrentMapPicker ref="currentMapPicker" :catalog="mapCatalog" :catalog-error="catalogError" :refresh-catalog="refreshMapCatalog" :odometry="mapScenePose"
                 :last-patrol="lastPatrol" @patrol-change="lastPatrol = $event" @switching-change="mapSwitching = $event" />
+            </template>
+            <template #topic-recording>
+              <WorkbenchTopicRecording :task="livePatrol?.active" />
             </template>
           </ControlDeck>
           <WorkbenchRobotStatus v-if="realWorkbench" :odometry="odometry" @telemetry="realRobot = $event" />

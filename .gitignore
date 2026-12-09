@@ -8,4 +8,5 @@ dist/
 *.log
 .DS_Store
 /.m20-route-maps/
+/.m20-topic-recordings/
 /m20-workbench-release.tar.gz

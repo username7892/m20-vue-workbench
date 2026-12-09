@@ -313,6 +313,7 @@ onBeforeUnmount(() => {
           <button v-if="patrol.canDismissPending" type="button" class="deck-btn" @click="emit('dismiss-pending-launch')">放弃上次启动请求</button>
         </template>
         <p v-if="patrol?.launchReviewMessage" class="deck-hint" role="status">{{ patrol.launchReviewMessage }}</p>
+        <slot name="topic-recording" />
       </div>
 
       <form v-show="tab === 'mapping'" :id="`${deckId}-mapping`" class="deck-body" role="tabpanel"

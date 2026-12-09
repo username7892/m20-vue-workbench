@@ -67,6 +67,8 @@ M20_RUN_GID=1003
 
 UID 和 GID 使用 GOS 上运行服务的账号。数据根目录需要包含 `route-maps/`、`local-maps/` 和 `pose-demo/`。首次迁移时，把本机 `.m20-route-maps/`、`local-maps/` 和 `public/pose-demo/` 的内容分别复制到这三个目录。`route-maps/` 对运行账号开放写入，用于保存路线和 106 地图的绑定。这些数据目录独立于每次发布。
 
+巡检话题录制默认使用数据根目录下的 `topic-recordings/`。如果 GOS 有独立数据分区，可通过 `M20_RECORDINGS_DIRECTORY` 指定该分区上的目录。部署前创建目录并给运行账号写权限。下载包解压后，`bag/` 内包含 ROS 2 SQLite3 数据库和 `metadata.yaml`。回放 RTK 话题时加载设备使用的 `fibocom_msgs` 消息包。
+
 在发布目录运行 `docker compose --env-file /path/to/gos.env up -d --build`。打开 [GOS 巡检工作台](http://172.20.21.2:5178/inspection)。实机建图还使用 GOS 网关的命名建图命令和 106 上既有的命名建图授权。
 
 ### GOS 更换 IP 后更新工作台
