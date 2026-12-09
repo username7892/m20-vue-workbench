@@ -17,6 +17,7 @@ import { createRouteEditor,routeEditorKey } from './routeEditor'
 import { isAutonomousRoute } from './routeModel'
 import { workbenchTools } from './sections.js'
 import { routesForMap } from './routeMaps'
+import { patrolDockText, readPatrolDock, samePatrolDock } from './patrolDock'
 import type { WorkbenchMapCatalog } from '../workbench/useWorkbenchMapCatalog'
 const layout=inject(layoutKey,ref<'cockpit'|'handheld'>('cockpit'))
 const mainView=ref<'video'|'map'>('video')
@@ -110,12 +111,14 @@ const serverPatrolRoute=ref('')
 onMounted(async()=>{try{serverPatrolRoute.value=(await request<{routeId:string}>('/api/patrol/last-route'))?.routeId||''}catch{/* Keep the existing selection if the preference cannot be read. */}})
 const mode = ref<TaskMode>('PATROL')
 const confirmed = ref(false)
+const checkingPatrol = ref(false)
+const patrolError = ref('')
 const routeError = computed(() => store.routes.error || store.routeMaps.error || props.mapCatalogError)
 const eligibleRoutes = computed(() => store.routes.stale || store.routeMaps.stale ? []
   : routesForMap(store.routes.data, store.routeMaps.data, mapCatalog.value?.activeId || ''))
 const selectedRoute = computed(() => eligibleRoutes.value.find(r => r.id === selectedRouteId.value))
 const dockMapId = computed(() => mode.value === 'CHARGE' ? selectedRoute.value?.points[0]?.mapId
-  : selectedRoute.value?.points.find(point => point.pointTask?.action === 'CHARGE')?.mapId)
+  : props.focusDock ? selectedRoute.value?.points.at(-1)?.mapId : undefined)
 const dockCoordinates = ref<HTMLElement | null>(null)
 watch(() => props.focusDock, focus => { if (focus) mode.value = 'PATROL' }, { immediate: true })
 watch(() => props.focusDock && selectedRoute.value?.id === props.requestedRouteId ? dockCoordinates.value : null, card => {
@@ -178,14 +181,42 @@ watch([() => props.view, () => props.editRoutes], ([view, editRoutes]) => {
 const coordinate = (value: number | undefined) => Number.isFinite(value) ? value!.toFixed(2) : '—'
 const statusLabel = (status: string | undefined) => ({ RUNNING: '运行中', PAUSED: '已暂停', SUCCEEDED: '已完成', FAILED: '失败', CANCELED: '已取消', CREATED: '已创建', INITIALIZED: '已初始化' }[status || ''] || status || '待命')
 async function launch() {
-  if (blocked.value) return
+  if (blocked.value || checkingPatrol.value) return
   const route = selectedRoute.value!
-  const dock=store.dockPreview,usesDock=mode.value==='CHARGE'||route.points.some(p=>p.pointTask?.action==='CHARGE')
-  const dockText=usesDock&&dock?`\n回充点：充电朝向反向 ${dock.distance} 米；X ${dock.x.toFixed(3)} / Y ${dock.y.toFixed(3)}，朝向 ${(dock.yaw*180/Math.PI).toFixed(1)}°。末点将替换为此位置，请一并确认接近通道。`:'\n末点充电任务使用已确认桩位或兼容目标。'
-  if (!window.confirm(`确认启动${mode.value === 'CHARGE' ? '一键充电' : customMotion.value?'按点位参数巡检':'低速自主巡检'}？\n路线：${route.name}（v${route.version}）\n${customMotion.value?'将保留楼梯、速度、朝向和行进方式。直线导航不等于自主绕障。\n':''}将产生机器人运动。现场通道已清空、急停可用且操作员在场。${dockText}`)) return
-  const chosenMode = mode.value
-  confirmed.value = false
-  await store.launch(route.id, chosenMode, true,!customMotion.value)
+  const autonomous = !customMotion.value
+  patrolError.value = ''
+  if (mode.value === 'CHARGE') {
+    const dock = store.dockPreview
+    const detail = dock ? `\n接近位置 X ${dock.x.toFixed(3)} / Y ${dock.y.toFixed(3)} 米。` : ''
+    if (!window.confirm(`确认启动一键充电「${route.name}」？请确认通道已清空、急停可用且操作员在场。${detail}`)) return
+    confirmed.value = false
+    await store.launch(route.id, 'CHARGE', true, autonomous)
+    return
+  }
+
+  const mapKey = mapCatalog.value?.activeId || ''
+  checkingPatrol.value = true
+  try {
+    let dock = await readPatrolDock(route, mapKey)
+    const motion = autonomous ? '低速自主巡检' : '按点位参数巡检'
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (!window.confirm(`确认开始${motion}「${route.name}」？\n地图 ${mapKey}。请确认通道已清空、急停可用且操作员在场。${patrolDockText(dock)}`)) return
+      await store.refresh()
+      if (!mapKey || blocked.value || mode.value !== 'PATROL' || selectedRoute.value?.id !== route.id
+        || selectedRoute.value.version !== route.version || mapCatalog.value?.activeId !== mapKey
+        || !customMotion.value !== autonomous) throw new Error('地图、路线或巡检状态已更新，请重新核对')
+      const current = await readPatrolDock(route, mapKey)
+      if (!samePatrolDock(dock, current)) {
+        dock = current
+        continue
+      }
+      confirmed.value = false
+      await store.launch(route.id, 'PATROL', true, autonomous, { dockCoordinateRevision: current?.revision, mapKey, routeVersion: route.version, faceRecordedDock: true })
+      return
+    }
+    throw new Error('充电位置再次变化，请重新点击启动核对末点朝向')
+  } catch (reason) { patrolError.value = reason instanceof Error ? reason.message : String(reason) }
+  finally { checkingPatrol.value = false }
 }
 async function act(action: TaskAction) {
   const task = store.task.data
@@ -229,7 +260,8 @@ function chargePanel() {mode.value='CHARGE';panel.value='tasks';confirmed.value=
           <DockCoordinates :map-id="dockMapId" />
         </section>
         <label class="site-confirm"><input v-model="confirmed" data-testid="site-confirm" type="checkbox" :disabled="store.busy"><span><strong>现场安全条件已确认</strong><small>通道清空，急停可用，操作员在场</small></span></label>
-        <button class="primary full" data-testid="start-task" :disabled="!!blocked" @click="launch">{{ store.busy ? '等待后端结果…' : mode === 'CHARGE' ? '确认并启动充电' : '确认并启动巡检' }}</button>
+        <button class="primary full" data-testid="start-task" :disabled="!!blocked || checkingPatrol" @click="launch">{{ store.busy || checkingPatrol ? '等待后端结果…' : mode === 'CHARGE' ? '确认并启动充电' : '确认并启动巡检' }}</button>
+        <p v-if="patrolError" class="error-text" role="alert">{{ patrolError }}</p>
         <p class="hint warning">{{ blocked || '启动后机器人可能运动；仍需下一步确认。' }}</p>
         <div class="button-row"><button :disabled="taskControlsBlocked || store.task.data?.status !== 'RUNNING'" @click="act('pause')">暂停</button><button :disabled="taskControlsBlocked || !!resumeBlock || store.task.data?.status !== 'PAUSED'" :title="resumeBlock" @click="act('resume')">继续</button><button class="danger" :disabled="taskControlsBlocked || !store.task.data || ['FAILED','SUCCEEDED','CANCELED'].includes(store.task.data.status)" @click="act('cancel')">取消任务</button></div>
         <!-- 巡检录制: 仅在巡检运行中可操作 -->

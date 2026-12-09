@@ -818,7 +818,6 @@ function setLayer(id, checked) {
             @start-map="currentMapPicker?.startMapping($event)" @save-map="currentMapPicker?.stopMapping()"
             @apply-saved-map="currentMapPicker?.applySavedMap()" @release-map-operation="currentMapPicker?.release()"
             @refresh-map-status="currentMapPicker?.refreshMapStatus()"
-            @set-dock-approach="livePatrol?.setDockApproach()"
             @patrol-control="navigateSection('m20-tasks', { editorId: livePatrol?.active?.route?.id || liveRoute?.id })"
             @pick-pose="toggleLivePick" @confirm-pose="confirmLivePose" @live-destination="navigateSection($event)">
             <template #current-map>

@@ -1,16 +1,7 @@
 import { HttpError, request } from './api'
-import type { MapOption } from './types'
 
 export interface DockPose { x: number; y: number; z: number; yaw: number; mapId: number }
 export interface DockCalibration { mapId: number; dock: DockPose; version: number; updatedAt: string }
-
-export async function requireActiveDockMap(mapKey: string) {
-  const maps = await request<MapOption[]>('/api/map/available')
-  const active = maps?.filter(map => map.active)
-  if (active?.length !== 1 || active[0]?.id !== mapKey) {
-    throw new HttpError(409, '实机当前地图已变化，请重新核对路线所属地图')
-  }
-}
 
 function readCalibration(value: unknown, mapId: number): DockCalibration {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('桩位响应不完整，请重新读取核实')

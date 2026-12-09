@@ -3,8 +3,6 @@ import { computed,inject } from 'vue'
 import { consoleKey } from './store'
 import { routeEditorKey } from './routeEditor'
 import { estimateStairZ,pointDefaults,pointKind,routeIssues,setPointKind,taskDefaults,transitCandidates } from './routeModel'
-import DockCalibration from './DockCalibration.vue'
-import DockCoordinates from './DockCoordinates.vue'
 import { request } from './api'
 import type { Route } from './types'
 const emit=defineEmits<{pick:[];saved:[string]}>()
@@ -57,8 +55,6 @@ async function reread(){if(store.configuration.scope!=='routes'){state.error='�
           <div class="button-row"><button type="button" :disabled="state.selected===0" @click="editor.move(-1)">上移</button><button type="button" :disabled="state.selected===state.draft.points.length-1" @click="editor.move(1)">下移</button><button type="button" class="danger" @click="editor.remove">删除本点</button></div>
           <label class="field">点类型<select :value="pointKind(point)" data-testid="editor-kind" @change="kind(($event.target as HTMLSelectElement).value)"><option value="TASK">任务点</option><option value="TRANSIT">过渡点（自动经过）</option><option value="CHARGE" :disabled="state.selected!==state.draft.points.length-1">充电任务（仅末点）</option><option v-if="point.pointInfo===3" value="LEGACY_DOCK">旧物理充电终点（原样保留）</option></select></label>
           <p v-if="pointKind(point)==='CHARGE'" class="hint">生成模式下，执行时直接以生成的接近点替换本末点，不先访问原坐标；地图显示实际执行位置，路线原始坐标保留。保存距离后，在启动巡检时统一确认。</p>
-          <DockCalibration v-if="pointKind(point)==='CHARGE'&&Number.isInteger(point.mapId)&&point.mapId>=0" :map-id="point.mapId"/>
-          <DockCoordinates v-if="pointKind(point)==='CHARGE'&&Number.isInteger(point.mapId)&&point.mapId>=0" :map-id="point.mapId"/>
           <div class="editor-fields"><label v-for="(label,key) in {x:'X / 米',y:'Y / 米',z:'Z / 米',mapId:'地图编号'}" :key="key" class="field">{{ label }}<input v-model.number="point[key]" type="number" step="any" :data-testid="`editor-${key}`"></label></div>
           <label class="field">朝向 / °（留空自动）<input type="number" min="-180" max="180" step="any" :value="point.yaw===1000?'':point.yaw*180/Math.PI" @change="angle(($event.target as HTMLInputElement).value)"></label>
           <div class="editor-fields"><label class="field">地形<select v-model="point.mode" data-testid="editor-terrain" @change="terrain"><option value="FLAT">平地</option><option value="STAIR">楼梯</option></select></label><label class="field">导航方式<select v-model.number="point.navigationMode"><option :value="1">自主导航</option><option :value="0">直线导航</option></select></label><label class="field">步态<select v-model.number="point.gait"><option :value="0x3002">敏捷平地</option><option :value="0x3003">敏捷楼梯</option></select></label><label class="field">速度档位<select v-model.number="point.speed" data-testid="editor-speed"><option :value="0">正常（0）</option><option :value="1">低速（1）</option><option :value="2">高速（2）</option></select></label><label class="field">行进姿态<select v-model.number="point.manner"><option :value="0">前进行走</option><option :value="1">倒退行走</option></select></label><label class="field">停避障<select v-model.number="point.obstacleMode"><option :value="0">开启</option><option :value="1">关闭</option></select></label></div>

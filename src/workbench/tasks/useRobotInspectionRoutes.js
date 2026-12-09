@@ -92,7 +92,20 @@ export function useRobotInspectionRoutes(enabled, catalog, localTasks) {
     const draft = editor.state.draft
     draft.name = form.name
     if (original && task.mapId && task.mapId !== form.mapId) draft.returnToDock = null
-    draft.points = form.points.map((point, index) => routePoint(point, index, copyPoints ? original.points[point.sourceIndex] : null, mapNumber))
+    draft.points = form.points.map((point, index) => {
+      const saved = routePoint(point, index, copyPoints ? original.points[point.sourceIndex] : null, mapNumber)
+      const charge = form.returnToCharge && index === form.points.length - 1
+      if (saved.pointTask?.action === 'CHARGE' || saved.pointInfo === 3) {
+        saved.pointInfo = 1
+        saved.yaw = 1000
+        saved.pointTask = { ...pointDefaults(index).pointTask, ...saved.pointTask, action: 'NONE' }
+      }
+      if (charge) {
+        saved.pointInfo = 1
+        saved.pointTask = { ...pointDefaults(index).pointTask, ...saved.pointTask, action: 'CHARGE', waitMs: 0, manualApproval: false }
+      }
+      return saved
+    })
     editor.state.mapKey = form.mapId
 
     const route = await editor.save()

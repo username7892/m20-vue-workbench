@@ -8,7 +8,7 @@ import type { RfidConnection } from './rfidFeedback'
 import type { MapSession,PatrolSchedule,DockPreview } from './types'
 import type { Health, Robot, Route, RouteMapBinding, Task, MapMetadata, MapOption, Video, Rfid, Person, TaskMode, TaskAction, DetectionStreams, HelmetAlert } from './types'
 
-interface PendingLaunch { routeId: string; mode: TaskMode; key: string;autonomousPatrol?:boolean;dockCoordinateRevision?:number;mapKey?:string;routeVersion?:number }
+interface PendingLaunch { routeId: string; mode: TaskMode; key: string;autonomousPatrol?:boolean;dockCoordinateRevision?:number;mapKey?:string;routeVersion?:number;faceRecordedDock?:boolean }
 export type SettingsKind = 'rfid' | 'detection' | 'scan'
 function object(value: unknown): value is Record<string, unknown> { return value !== null && typeof value === 'object' && !Array.isArray(value) }
 function cameraFlags(value: unknown) { return object(value) && ['front', 'rear', 'lowlight'].every(key => typeof value[key] === 'boolean') }
@@ -170,7 +170,8 @@ export function createConsoleStore({ mapControlsOnly = false } = {}) {
     sendingLaunches.add(pending.key)
     const run = async () => {
       try {
-        const result = await startTask(pending.routeId, pending.mode, true, pending.key,pending.autonomousPatrol??pending.mode==='PATROL',pending.dockCoordinateRevision)
+        const result = await startTask(pending.routeId, pending.mode, true, pending.key,pending.autonomousPatrol??pending.mode==='PATROL',pending.dockCoordinateRevision,
+          pending.faceRecordedDock ? { routeVersion: pending.routeVersion, mapKey: pending.mapKey } : undefined)
         if (!result) throw new Error('启动请求未返回任务，结果未知')
         if(pending.mode==='PATROL')rememberPatrolRoute(pending.routeId)
         state.pendingLaunch = null
@@ -240,12 +241,12 @@ export function createConsoleStore({ mapControlsOnly = false } = {}) {
     start() { poller.start() },
     stop() { disposed = true; poller.stop(); readController?.abort(); stopAlerts();stopDockPreview() },
     acknowledgeHelmetAlert() { if (state.helmetAlert) state.helmetAlert.acknowledged = true },
-    async launch(routeId: string, mode: TaskMode, confirmed: boolean,autonomousPatrol=true, options: {dockCoordinateRevision?: number; mapKey?: string; routeVersion?: number} = {}) {
+    async launch(routeId: string, mode: TaskMode, confirmed: boolean,autonomousPatrol=true, options: {dockCoordinateRevision?: number; mapKey?: string; routeVersion?: number; faceRecordedDock?: boolean} = {}) {
       syncPendingLaunch()
       if (state.busy || direct.directOperation.uncertain || config.configuration.uncertain || state.mapSession.data?.mapping || state.schedule.data?.enabled || state.schedule.data?.state==='STARTING' || state.settingsOperation.pending || state.settingsOperation.uncertain || state.pendingLaunch || disposed || !confirmed || !routeId) return
       const needsDock=mode==='CHARGE'||state.routes.data?.find(r=>r.id===routeId)?.points.some(p=>p.pointTask?.action==='CHARGE')
-      const dockCoordinateRevision = needsDock ? options.dockCoordinateRevision ?? state.dockPreview?.revision : undefined
-      const pending = { routeId, mode, key: requestId(),autonomousPatrol,dockCoordinateRevision,mapKey:options.mapKey,routeVersion:options.routeVersion }
+      const dockCoordinateRevision = needsDock ? options.dockCoordinateRevision ?? (options.faceRecordedDock ? undefined : state.dockPreview?.revision) : undefined
+      const pending = { routeId, mode, key: requestId(),autonomousPatrol,dockCoordinateRevision,mapKey:options.mapKey,routeVersion:options.routeVersion,faceRecordedDock:options.faceRecordedDock }
       try { sessionStorage.setItem(pendingStorageKey, JSON.stringify(pending)) } catch { state.operationError = '无法保存幂等请求，已阻止启动；请启用浏览器会话存储后重试'; return }
       state.pendingLaunch = pending
       await sendLaunch(pending)

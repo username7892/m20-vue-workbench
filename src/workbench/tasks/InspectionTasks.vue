@@ -1,8 +1,7 @@
 <script setup>
-import { computed, nextTick, onBeforeUnmount, provide, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { ChevronDown, Plus, X } from 'lucide-vue-next'
 import { requestId } from '../../m20-console/api'
-import { consoleKey } from '../../m20-console/store'
 import InspectionRouteEditor from './InspectionRouteEditor.vue'
 import { useRobotInspectionRoutes } from './useRobotInspectionRoutes.js'
 
@@ -35,7 +34,6 @@ const dateFormat = new Intl.DateTimeFormat('zh-CN', {
 const { tasks, storageError, persist } = props.taskStore
 const currentCatalog = computed(() => props.mapCatalogError ? null : props.mapCatalog)
 const robot = useRobotInspectionRoutes(computed(() => props.active && props.real), currentCatalog, tasks)
-provide(consoleKey, robot.store)
 const visibleTasks = computed(() => props.real
   ? [...tasks.value.filter(task => !task.gosRouteId), ...robot.tasks.value] : tasks.value.filter(task => !task.gosRouteId))
 const availableMaps = computed(() => props.real ? (currentCatalog.value?.maps ?? []).map(id => ({ id, label: id })) : props.maps)

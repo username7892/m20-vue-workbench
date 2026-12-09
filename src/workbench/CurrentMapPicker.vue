@@ -62,7 +62,7 @@ const mapRoutes = computed(() => store.routes.stale || store.routeMaps.stale ? [
   : routesForMap(store.routes.data, store.routeMaps.data, activeId.value))
 const routeStatus = computed(() => store.routes.error || store.routeMaps.error || (store.routes.loading || store.routeMaps.loading ? '正在读取路线…' : ''))
 const patrol = reactive(useWorkbenchPatrol(store, {
-  activeId, routes: mapRoutes, blocked: () => Boolean(props.catalogError || target.value), refresh: props.refreshCatalog, pose: () => props.odometry,
+  activeId, routes: mapRoutes, blocked: () => Boolean(props.catalogError || target.value), refresh: props.refreshCatalog,
 }, props.lastPatrol))
 watch(() => patrol.snapshot, value => emit('patrol-change', value))
 async function relocate(pose: RelocationPose, map: MapMetadata) {

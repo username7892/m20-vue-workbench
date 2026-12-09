@@ -28,7 +28,7 @@ const props = defineProps({
 
 const emit = defineEmits([
   'map-change', 'route-change', 'configure-routes', 'pick-pose', 'confirm-pose', 'start-route', 'stop-route',
-  'start-map', 'save-map', 'move', 'release', 'live-destination', 'retry-patrol', 'patrol-control', 'set-dock-approach',
+  'start-map', 'save-map', 'move', 'release', 'live-destination', 'retry-patrol', 'patrol-control',
   'apply-saved-map', 'release-map-operation', 'refresh-map-status',
   'review-pending-launch', 'dismiss-pending-launch',
 ])
@@ -292,15 +292,6 @@ onBeforeUnmount(() => {
         </button>
         <p v-if="patrol?.feedback" class="deck-hint" role="alert">{{ patrol.feedback }}</p>
         <p v-else-if="patrolBlock && routeId" class="deck-hint" role="status">{{ patrolBlock }}</p>
-        <template v-if="routeId && patrol?.dockReviewRouteId === routeId">
-          <p class="deck-hint">请先回到回充接近点，然后点击确定设置回充接近点。</p>
-          <button type="button" class="deck-btn" :disabled="patrol.busy || !!patrol.dockSetupBlock" @click="emit('set-dock-approach')">
-            {{ patrol.settingDock ? '正在设置回充接近点…' : '确定设置回充接近点' }}
-          </button>
-          <p v-if="patrol.dockSetupError" class="deck-hint" role="alert">{{ patrol.dockSetupError }}</p>
-          <p v-else-if="patrol.dockSetupBlock && !patrol.settingDock" class="deck-hint" role="status">{{ patrol.dockSetupBlock }}</p>
-        </template>
-        <p v-if="patrol?.dockSetupMessage" class="deck-hint" role="status">{{ patrol.dockSetupMessage }}</p>
         <div v-if="patrol?.active || patrol?.pending || patrol?.dockNeedsReadback || routeId && patrolBlock?.includes('充电')" class="deck-pair">
           <button type="button" class="deck-btn" @click="emit('patrol-control')">巡检控制</button>
           <button v-if="patrol?.pending?.mapKey && !patrol.checking" type="button" class="deck-btn" :disabled="!!patrol.retryBlock"
