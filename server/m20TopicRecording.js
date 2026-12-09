@@ -177,7 +177,7 @@ export function createM20TopicRecording(env, backend) {
   router.get('/:id/download', (req, res, next) => {
     const { id } = req.params
     if (!idPattern.test(id)) return fail(res, 404, '没有找到录制包')
-    res.set('Cache-Control', 'no-store').download(archive(id), archiveName(id), err => {
+    res.set('Cache-Control', 'no-store').download(archive(id), archiveName(id), { dotfiles: 'allow' }, err => {
       if (err && !res.headersSent) {
         if (err.code === 'ENOENT') fail(res, 404, '录制包尚未生成')
         else next(err)
