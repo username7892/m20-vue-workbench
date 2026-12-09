@@ -29,7 +29,12 @@ let downloadId = ''
 try { downloadId = sessionStorage.getItem(downloadKey) ?? '' } catch { /* Stay within this page. */ }
 
 const recording = computed(() => status.value?.recording)
-const matchingTopics = computed(() => extraTopics.value?.filter(topic => topic.name.toLowerCase().includes(topicFilter.value.trim().toLowerCase())) ?? [])
+const primaryTopics = computed(() => status.value?.topics.filter(topic => topic.id !== 'rtk-xyz') ?? [])
+const moreTopics = computed(() => [
+  ...(status.value?.topics.filter(topic => topic.id === 'rtk-xyz') ?? []),
+  ...(extraTopics.value ?? []),
+])
+const matchingTopics = computed(() => moreTopics.value.filter(topic => topic.name.toLowerCase().includes(topicFilter.value.trim().toLowerCase())))
 const ongoing = computed(() => ['starting', 'recording', 'stopping', 'packing'].includes(recording.value?.state ?? ''))
 const canStart = computed(() => props.task?.status === 'RUNNING' && status.value?.available && !readError.value && !ongoing.value && !!selected.value?.length)
 const states = { starting: '连接 ROS 话题…', recording: '录制中', stopping: '正在停止…', packing: '正在压缩…', ready: '录制包已生成', error: '录制未完成' }
@@ -118,7 +123,7 @@ onUnmounted(() => { version++; poller.stop() })
     </label>
     <fieldset v-if="status?.available" :disabled="ongoing || pending">
       <legend>选择 topic</legend>
-      <label v-for="topic in status.topics" :key="topic.id">
+      <label v-for="topic in primaryTopics" :key="topic.id" class="recording-topic">
         <input v-model="selected" type="checkbox" :value="topic.id">
         <span>{{ topic.label }} <small>{{ topic.source }}</small></span>
       </label>
@@ -128,13 +133,13 @@ onUnmounted(() => { version++; poller.stop() })
         <p v-if="readingTopics" role="status">正在读取 106 上发布的话题</p>
         <p v-else-if="catalogError" role="alert">{{ catalogError }}</p>
         <p v-else-if="extraTopics?.length === 0">没有发现其他可录制的话题</p>
-        <template v-if="extraTopics?.length">
+        <template v-if="moreTopics.length">
           <input v-model="topicFilter" type="search" aria-label="搜索 ROS 话题" placeholder="搜索话题名称">
           <p v-if="!matchingTopics.length">没有匹配的话题</p>
           <div v-else class="recording-topic-list">
-            <label v-for="topic in matchingTopics" :key="topic.id">
+            <label v-for="topic in matchingTopics" :key="topic.id" class="recording-topic">
               <input v-model="selected" type="checkbox" :value="topic.id">
-              <small>{{ topic.name }}</small>
+              <span><template v-if="topic.label !== topic.name">{{ topic.label }} </template><small>{{ topic.source }}</small></span>
             </label>
           </div>
         </template>
@@ -164,6 +169,8 @@ fieldset { min-width: 0; padding: 0; margin: 0; border: 0; }
 legend { margin-bottom: 4px; font-size: 12px; color: var(--muted); }
 .recording-panel label { display: flex; align-items: center; gap: 6px; min-height: 26px; }
 .recording-panel input { flex: none; }
+.recording-topic { font-size: 12px; }
+.recording-topic small { font-size: 10px; }
 .recording-name span { flex: none; font-size: 12px; }
 .recording-name input { flex: 1; min-width: 0; min-height: 30px; padding: 4px 6px; border: 1px solid var(--field-line); border-radius: 5px; background: var(--inset); color: var(--text); }
 .recording-panel summary { cursor: pointer; font-size: 12px; }
