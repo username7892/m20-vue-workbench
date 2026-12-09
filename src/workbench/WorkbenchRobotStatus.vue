@@ -45,6 +45,8 @@ const battery = computed(() => {
   const percent = onlineRobot.value?.batteryPercent
   return typeof percent === 'number' && percent >= 0 && percent <= 100 ? `${percent}%` : '—'
 })
+const chargingStates = ['未充电', '进桩中', '充电中', '退桩中', '充电异常', '在桩未充电']
+const charging = computed(() => onlineRobot.value ? chargingStates[onlineRobot.value.chargeState] ?? '状态未知' : '—')
 </script>
 
 <template>
@@ -59,6 +61,7 @@ const battery = computed(() => {
       <div><dt>电量</dt><dd>{{ battery }}</dd></div>
       <div><dt>定位</dt><dd :title="onlineRobot?.errorCode">{{ onlineRobot ? (onlineRobot.localizationReady ? '就绪' : '未就绪') : '—' }}</dd></div>
       <div><dt>导航</dt><dd>{{ onlineRobot ? (onlineRobot.navigationReady ? '就绪' : '未就绪') : '—' }}</dd></div>
+      <div><dt>充电</dt><dd>{{ charging }}</dd></div>
     </dl>
   </section>
   <RobotPoseCard live :connected="Boolean(odometry)" :pose="odometry" />
@@ -71,7 +74,7 @@ const battery = computed(() => {
 .live-heading h2 { font-size: .88rem; font-weight: 650; }
 .live-heading h2 svg { color: var(--accent); }
 .live-connection { color: var(--muted); font-size: .74rem; }
-.live-values { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; margin: 10px 0 0; }
+.live-values { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; margin: 10px 0 0; }
 .live-values dt { color: var(--muted); font-size: .73rem; }
 .live-values dd { margin: 4px 0 0; font-size: .88rem; font-weight: 650; }
 </style>

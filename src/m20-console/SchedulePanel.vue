@@ -8,7 +8,7 @@ const store=inject(consoleKey)!
 const routeId=ref(''),minutes=ref<string|number>('5'),siteConfirmed=ref(false),dirty=ref(false),pending=ref(false)
 const localError=ref(''),localMessage=ref('')
 const states:Record<string,string>={UNCONFIGURED:'未配置',DISABLED:'已停用',READY:'准备首轮',STARTING:'正在启动',RUNNING:'本轮运行中',WAITING:'等待下轮',WAITING_MANUAL:'等待手动任务结束',PAUSED:'已暂停，需人工核实'}
-const reasons:Record<string,string>={NOT_CONFIGURED:'请先保存路线与间隔',CONFIGURED_REQUIRES_CONFIRMATION:'配置已保存，等待现场确认',RESTART_REQUIRES_CONFIRMATION:'服务重启后须重新确认',OPERATOR_DISABLED:'操作员已停用后续轮次',ROUTE_CHANGED:'路线版本已变化，核实后重新配置',MANUAL_TASK_ACTIVE:'手动任务优先，计划不会抢占',CONTROL_DISABLED:'运动控制未启用',START_FAILED:'首轮或下轮启动失败',STATE_UNKNOWN:'后端状态待核实',STOP_REQUESTED:'已请求停止',CONFIG_READ_FAILED:'配置读取失败'}
+const reasons:Record<string,string>={NOT_CONFIGURED:'请先保存路线与间隔',CONFIGURED_REQUIRES_CONFIRMATION:'配置已保存，等待现场确认',RESTART_REQUIRES_CONFIRMATION:'服务重启后须重新确认',OPERATOR_DISABLED:'操作员已停用后续轮次',ROUTE_CHANGED:'路线版本已变化，核实后重新配置',DOCK_PLAN_UNAVAILABLE:'地图、定位或充电位置状态已变化，请核对当前地图和充电记录后重新启用',ROUTE_PLAN_UNAVAILABLE:'请核对保存的路线和末点回充设置后重新启用',MANUAL_TASK_ACTIVE:'手动任务优先，计划不会抢占',CONTROL_DISABLED:'运动控制未启用',START_FAILED:'首轮或下轮启动失败',STATE_UNKNOWN:'后端状态待核实',STOP_REQUESTED:'已请求停止',CONFIG_READ_FAILED:'配置读取失败'}
 function parse(value:unknown):PatrolSchedule {
   if(!value||typeof value!=='object'||Array.isArray(value))throw new Error('周期计划响应不完整，结果未知')
   const v=value as Record<string,unknown>
@@ -28,12 +28,19 @@ const saved=computed(()=>{
 })
 const route=computed(()=>store.routes.data?.find(item=>item.id===routeId.value))
 const savedRoute=computed(()=>store.routes.data?.find(item=>item.id===saved.value?.routeId))
+const chargesAtEnd=computed(()=>savedRoute.value?.points.at(-1)?.pointTask?.action==='CHARGE')
+const currentMap=computed(()=>{
+  const active=store.maps.data?.filter(map=>map.active)
+  return !store.maps.stale&&active?.length===1 ? active[0].id : ''
+})
+const routeMap=computed(()=>!store.routeMaps.stale ? store.routeMaps.data?.find(binding=>
+  binding.routeId===savedRoute.value?.id&&binding.routeVersion===savedRoute.value?.version)?.mapKey : undefined)
 const validMinutes=computed(()=>String(minutes.value).trim()!==''&&Number.isInteger(Number(minutes.value))&&Number(minutes.value)>=1&&Number(minutes.value)<=1440)
 const unsaved=computed(()=>!saved.value||routeId.value!==saved.value.routeId||Number(minutes.value)*60!==saved.value.intervalSeconds)
 watch(()=>store.schedule.data,()=>{
   if(!dirty.value&&saved.value){routeId.value=saved.value.routeId||'';minutes.value=String(saved.value.intervalSeconds?saved.value.intervalSeconds/60:5)}
 },{immediate:true})
-watch(()=>JSON.stringify([saved.value?.routeId,saved.value?.routeVersion,savedRoute.value?.version]),()=>{siteConfirmed.value=false})
+watch(()=>[saved.value?.routeId,saved.value?.routeVersion,savedRoute.value?.version,routeMap.value,currentMap.value].join('|'),()=>{siteConfirmed.value=false})
 function sharedBlock() {
   if(pending.value)return '请求处理中，请等待结果'
   const reason=store.configurationBlock(true)
@@ -52,6 +59,8 @@ const enableBlock=computed(()=>{
   if(saved.value?.enabled||saved.value?.state==='STARTING')return '计划已启用或正在启动，请观察后端状态'
   if(!saved.value?.routeId||!savedRoute.value)return '请先保存有效路线配置'
   if(unsaved.value)return '表单有未保存更改，请先保存或恢复已保存配置'
+  if(chargesAtEnd.value&&!routeMap.value)return '请先在巡检任务中核对路线所属地图并保存'
+  if(chargesAtEnd.value&&routeMap.value!==currentMap.value)return '请先切换到这条路线所属的地图并确认定位就绪'
   if(!siteConfirmed.value)return '请先确认现场长期巡检安全条件'
   return ''
 })
@@ -69,16 +78,17 @@ const nextStep=computed(()=>{
 async function write(kind:'save'|'enable') {
   if(kind==='save'?saveBlock.value:enableBlock.value)return
   const chosen=routeId.value,seconds=Number(minutes.value)*60
-  const fingerprint=JSON.stringify([saved.value,route.value?.version,savedRoute.value?.version])
+  const fingerprint=JSON.stringify([saved.value,route.value?.version,savedRoute.value?.version,routeMap.value,currentMap.value])
   const text=kind==='save'?`确认保存周期计划？\n路线：${route.value?.name} v${route.value?.version}\n每轮成功后间隔 ${minutes.value} 分钟。保存后保持停用，必须重新确认启用。`
     :`确认启用并开始首轮？\n路线：${savedRoute.value?.name} v${savedRoute.value?.version}\n此后机器人将在每轮成功结束后等待 ${saved.value!.intervalSeconds/60} 分钟，再周期运动；关闭网页不会停止后端计划。请确认现场长期安全条件及操作员知情。`
   if(!window.confirm(text))return
-  if((kind==='save'?saveBlock.value:enableBlock.value)||chosen!==routeId.value||seconds!==Number(minutes.value)*60||fingerprint!==JSON.stringify([saved.value,route.value?.version,savedRoute.value?.version]))return
+  if((kind==='save'?saveBlock.value:enableBlock.value)||chosen!==routeId.value||seconds!==Number(minutes.value)*60||fingerprint!==JSON.stringify([saved.value,route.value?.version,savedRoute.value?.version,routeMap.value,currentMap.value]))return
   pending.value=true;localError.value='';localMessage.value=''
   try{
     const result=await store.writeConfiguration(async()=>{
       const value=parse(await request(kind==='save'?'/api/patrol/schedule':'/api/patrol/schedule/enable',{
-        method:kind==='save'?'PUT':'POST',body:JSON.stringify(kind==='save'?{routeId:chosen,intervalSeconds:seconds}:{siteConfirmed:true}),
+        method:kind==='save'?'PUT':'POST',body:JSON.stringify(kind==='save'?{routeId:chosen,intervalSeconds:seconds}
+          :{siteConfirmed:true,routeId:chosen,routeVersion:savedRoute.value?.version,...(chargesAtEnd.value&&{mapKey:routeMap.value})}),
       }))
       if(kind==='save'&&(value.enabled||value.routeId!==chosen||value.intervalSeconds!==seconds)||kind==='enable'&&!value.enabled)
         throw new Error('周期计划响应与请求不一致，结果未知，请核实')

@@ -104,6 +104,7 @@ const lastPatrol = shallowRef(null)
 const livePatrol = computed(() => currentMapPicker.value?.patrol)
 const activePatrolRoute = computed(() => liveRouteChoices.value.find(item => item.id === livePatrol.value?.active?.route?.id))
 const liveRoute = computed(() => activePatrolRoute.value ?? liveRouteChoices.value.find(item => item.id === liveRouteIds.value.get(mapCatalog.value?.activeId)))
+watch([livePatrol, () => liveRoute.value?.id], ([patrol, id]) => patrol?.selectPreflightRoute(id ?? ''), { immediate: true })
 const routeExecution = computed(() => {
   const run = livePatrol.value?.snapshot
   const task = run?.task
@@ -143,10 +144,15 @@ watch(liveMapping, active => {
     liveView.value = 'scene'
   }
 })
-const liveStartBlock = computed(() => livePicking.value ? '请先退出重定位点选'
-  : livePatrol.value?.block(liveRoute.value?.id ?? '') ?? '正在读取巡检状态')
+const livePreflight = computed(() => {
+  if (livePicking.value) return { reason: '请先完成或退出重定位点选', action: 'exit-relocation' }
+  if (!livePatrol.value) return { reason: '正在读取巡检状态' }
+  const result = livePatrol.value.preflight
+  if (result?.action === 'relocate' && !livePickReady.value) return { ...result, action: 'refresh' }
+  return result
+})
 function startLivePatrol() {
-  if (!liveStartBlock.value && liveRoute.value) void livePatrol.value?.start(liveRoute.value.id)
+  if (!livePreflight.value && liveRoute.value) void livePatrol.value?.start(liveRoute.value.id)
 }
 const liveCandidate = ref(null)
 const liveRaster = computed(() => liveScene.value?.relocationMap ?? null)
@@ -811,9 +817,10 @@ function setLayer(id, checked) {
             :mapping="liveMapping" :mapping-controls="currentMapPicker?.mappingControls" :pose-map-ready="livePickReady" :picking="livePicking" :candidate="liveCandidate"
             :relocation-status="relocationStatus" :relocation-block="liveRelocationBlock"
             :routes="liveRouteChoices" :route-id="liveRoute?.id ?? ''" :route-status="currentMapPicker?.routeStatus"
-            :patrol="livePatrol" :patrol-block="liveStartBlock"
+            :patrol="livePatrol" :patrol-preflight="livePreflight"
             @route-change="selectLiveRoute" @configure-routes="openLiveTaskPage(true)"
             @start-route="startLivePatrol" @retry-patrol="livePatrol?.retry()"
+            @patrol-action="livePatrol?.act($event)" @refresh-patrol="livePatrol?.refreshPreflight()"
             @review-pending-launch="livePatrol?.reviewPendingLaunch()" @dismiss-pending-launch="livePatrol?.dismissPendingLaunch()"
             @start-map="currentMapPicker?.startMapping($event)" @save-map="currentMapPicker?.stopMapping()"
             @apply-saved-map="currentMapPicker?.applySavedMap()" @release-map-operation="currentMapPicker?.release()"

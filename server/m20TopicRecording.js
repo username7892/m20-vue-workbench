@@ -14,6 +14,8 @@ const defaultDirectory = fileURLToPath(new URL('../.m20-topic-recordings/', impo
 const profilePath = new URL('./m20RosProfile.sh', import.meta.url)
 const catalogPath = new URL('./listM20RecordingTopics.py', import.meta.url)
 const idPattern = /^[a-z0-9]+-[a-f0-9-]{36}$/
+const terminalTaskStates = new Set(['SUCCEEDED', 'FAILED', 'CANCELED', 'CANCELLED'])
+const historyPageSize = 20
 const invalidName = /[<>:"/\\|?*\u0000-\u001f\u007f]/u
 const recordingTime = new Intl.DateTimeFormat('en-GB', {
   timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
@@ -52,7 +54,10 @@ function defaultRecordingName(mapName, routeName, startedAt) {
   return `${namePart(mapName, '未识别地图')}_${namePart(routeName, '未命名路线')}_${year}${month}${day}-${hour}${minute}${second}`
 }
 
-export function createM20TopicRecording(env, backend) {
+export function createM20TopicRecording(env, backend, {
+  createWorker = () => fork(workerPath, [], { execArgv: [], stdio: ['ignore', 'ignore', 'inherit', 'ipc'] }),
+  taskPollMs = 3000,
+} = {}) {
   const router = express.Router()
   const ssh = m20NosSshArgs(env)
   const root = resolve(env.M20_RECORDINGS_DIRECTORY || defaultDirectory)
@@ -62,8 +67,18 @@ export function createM20TopicRecording(env, backend) {
   const busy = job => ['starting', 'recording', 'stopping', 'packing'].includes(job?.state)
   let latest = null, worker = null, loading, starting = false, catalog = [], discovering
 
-  const status = () => ({ available: Boolean(ssh && backend), topics: topicOptions, recording: latest })
+  const status = freeBytes => ({ available: Boolean(ssh && backend), topics: topicOptions, recording: latest, freeBytes })
   const fail = (res, code, message) => res.status(code).json({ error: message })
+
+  async function diskFreeBytes() {
+    const { bavail, bsize } = await statfs(root)
+    return bavail * bsize
+  }
+
+  async function recordingIds() {
+    const entries = await readdir(root, { withFileTypes: true })
+    return entries.filter(entry => entry.isDirectory() && idPattern.test(entry.name)).map(entry => entry.name).sort().reverse()
+  }
 
   async function discoverTopics() {
     const [profile, reader] = await Promise.all([readFile(profilePath, 'utf8'), readFile(catalogPath, 'utf8')])
@@ -98,6 +113,36 @@ export function createM20TopicRecording(env, backend) {
     return state ? JSON.parse(state) : null
   }
 
+  function stopRecording(job, stopReason) {
+    const child = worker
+    if (job !== latest || !child?.connected || !['starting', 'recording'].includes(job.state)) return
+    job.state = 'stopping'
+    if (stopReason) job.stopReason = stopReason
+    child.send('stop', error => { if (error) child.kill() })
+  }
+
+  function monitorTask(job) {
+    const controller = new AbortController()
+    const url = new URL(`/api/tasks/${encodeURIComponent(job.taskId)}`, backend)
+    const watching = () => !controller.signal.aborted && job === latest && ['starting', 'recording'].includes(job.state)
+    let timer
+    const schedule = () => { timer = setTimeout(check, taskPollMs).unref() }
+    async function check() {
+      if (!watching()) return
+      try {
+        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(5000)])
+        const response = await fetch(url, { signal })
+        if (response.ok && response.status !== 204) {
+          const task = await response.json()
+          if (watching() && task?.id === job.taskId && terminalTaskStates.has(task.status)) stopRecording(job, 'task-ended')
+        }
+      } catch { /* Keep capturing when the patrol state is temporarily unavailable. */ }
+      if (watching()) schedule()
+    }
+    schedule()
+    return () => { clearTimeout(timer); controller.abort() }
+  }
+
   async function finish(job, error = '') {
     job.state = 'packing'
     job.error = error
@@ -128,7 +173,7 @@ export function createM20TopicRecording(env, backend) {
     if (loading) return loading
     loading = (async () => {
       await mkdir(root, { recursive: true, mode: 0o750 })
-      const ids = (await readdir(root)).filter(id => idPattern.test(id)).sort().reverse()
+      const ids = await recordingIds()
       for (const id of ids) {
         latest = await readJob(id)
         if (!latest) continue
@@ -141,7 +186,36 @@ export function createM20TopicRecording(env, backend) {
 
   router.get('/', async (_req, res) => {
     if (ssh && backend) await load()
-    res.set('Cache-Control', 'no-store').json(status())
+    const freeBytes = ssh && backend ? await diskFreeBytes().catch(() => null) : null
+    res.set('Cache-Control', 'no-store').json(status(freeBytes))
+  })
+
+  router.get('/history', async (req, res) => {
+    const { before } = req.query
+    if (before !== undefined && (typeof before !== 'string' || !idPattern.test(before))) return fail(res, 400, '录制历史页参数无效')
+    const ids = await recordingIds().catch(error => {
+      if (error.code !== 'ENOENT') throw error
+      return []
+    })
+    const recordings = []
+    let nextBefore = null
+    for (const id of ids) {
+      if (before && id >= before) continue
+      try {
+        const saved = await readJob(id)
+        const job = { id, name: saved?.name }
+        const file = await stat(archive(job))
+        if (!file.isFile() || file.size === 0) continue
+        if (recordings.length === historyPageSize) {
+          nextBefore = recordings.at(-1).id
+          break
+        }
+        recordings.push({ id, filename: archiveName(job), bytes: file.size, startedAt: saved?.startedAt ?? null })
+      } catch (error) {
+        if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error
+      }
+    }
+    res.set('Cache-Control', 'no-store').json({ recordings, nextBefore })
   })
 
   router.get('/topics', async (_req, res) => {
@@ -155,10 +229,11 @@ export function createM20TopicRecording(env, backend) {
 
   router.post('/start', express.json({ limit: '8kb' }), async (req, res) => {
     if (!ssh || !backend) return fail(res, 503, '录制服务未配置')
-    const { taskId, topics: ids, name: inputName, startedAt: clientTime } = req.body ?? {}
+    const { taskId, topics: ids, name: inputName, startedAt: clientTime, autoStop = false } = req.body ?? {}
     const availableTopics = [...topicOptions, ...catalog]
     if (typeof taskId !== 'string' || !taskId || !Array.isArray(ids) || !ids.length || ids.length > 32
       || ids.some(id => !availableTopics.some(topic => topic.id === id))) return fail(res, 400, '请选择巡检任务和要录制的话题（最多 32 项）')
+    if (typeof autoStop !== 'boolean') return fail(res, 400, '巡检结束自动打包参数无效')
     const customName = typeof inputName === 'string' ? inputName.trim() : ''
     if ((inputName !== undefined && typeof inputName !== 'string') || (customName && !validRecordingName(customName))) {
       return fail(res, 400, '录制名称不能以点开头、含文件名禁用字符或超过 240 字节')
@@ -171,8 +246,7 @@ export function createM20TopicRecording(env, backend) {
       if (!response.ok) return fail(res, 502, '无法核对 GOS 的巡检任务状态')
       const task = response.status === 204 ? null : await response.json()
       if (!task || task.id !== taskId || task.status !== 'RUNNING') return fail(res, 409, '请在巡检开始运行后再录制')
-      const { bavail, bsize } = await statfs(root)
-      if (bavail * bsize <= 128 * 1024 * 1024) return fail(res, 507, 'GOS 剩余空间不足，无法开始录制')
+      if (await diskFreeBytes() <= 128 * 1024 * 1024) return fail(res, 507, 'GOS 剩余空间不足，无法开始录制')
       const topics = availableTopics.filter(topic => ids.includes(topic.id))
       const id = `${Date.now().toString(36)}-${randomUUID()}`
       const startedAt = Number.isSafeInteger(clientTime) && clientTime >= Date.UTC(2000, 0, 1) && clientTime < Date.UTC(2100, 0, 1) ? clientTime : Date.now()
@@ -183,13 +257,14 @@ export function createM20TopicRecording(env, backend) {
           .catch(() => [])
         name = defaultRecordingName(active.length === 1 ? active[0].id : null, task.route?.name, startedAt)
       }
-      const job = { id, taskId, name, topics, counts: topics.map(() => 0), bytes: 0, state: 'starting', startedAt, error: '' }
+      const job = { id, taskId, name, topics, counts: topics.map(() => 0), bytes: 0, state: 'starting', startedAt, autoStop, error: '' }
       const bag = join(directory(id), 'bag')
       await mkdir(bag, { recursive: true, mode: 0o750 })
       await save(job)
       latest = job
-      const child = fork(workerPath, [], { execArgv: [], stdio: ['ignore', 'ignore', 'inherit', 'ipc'] })
+      const child = createWorker()
       worker = child
+      const stopMonitor = autoStop ? monitorTask(job) : null
       let result
       child.on('message', update => {
         if (update.kind === 'progress') {
@@ -200,6 +275,7 @@ export function createM20TopicRecording(env, backend) {
       })
       child.on('error', () => { result = { error: 'GOS 无法启动录制进程' } })
       child.once('close', () => {
+        stopMonitor?.()
         worker = null
         void finish(job, result ? result.error : '录制进程中断')
       })
@@ -215,10 +291,7 @@ export function createM20TopicRecording(env, backend) {
     await load()
     const job = latest
     if (!job || job.id !== req.params.id) return fail(res, 404, '没有找到本次录制')
-    if (worker?.connected && ['starting', 'recording'].includes(job.state)) {
-      job.state = 'stopping'
-      worker.send('stop', error => { if (error) worker?.kill() })
-    }
+    stopRecording(job)
     res.status(202).json(job)
   })
 

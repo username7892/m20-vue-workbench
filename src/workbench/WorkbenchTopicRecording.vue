@@ -7,9 +7,11 @@ import type { Task } from '../m20-console/types'
 interface TopicOption { id: string; label: string; name: string; source: string; default?: boolean }
 interface Recording {
   id: string; name?: string; state: 'starting' | 'recording' | 'stopping' | 'packing' | 'ready' | 'error'
-  topics: TopicOption[]; counts: number[]; bytes: number; error: string
+  topics: TopicOption[]; counts: number[]; bytes: number; error: string; autoStop?: boolean; stopReason?: string
 }
-interface Status { available: boolean; topics: TopicOption[]; recording: Recording | null }
+interface Status { available: boolean; topics: TopicOption[]; recording: Recording | null; freeBytes?: number | null }
+interface Archive { id: string; filename: string; bytes: number }
+interface HistoryPage { recordings: Archive[]; nextBefore: string | null }
 
 const props = defineProps<{ task?: Task | null }>()
 const endpoint = '/api/workbench/topic-recordings'
@@ -17,6 +19,7 @@ const downloadKey = 'm20-topic-recording-download'
 const status = shallowRef<Status | null>(null)
 const selected = ref<string[] | null>(null)
 const recordingName = ref('')
+const autoStop = ref(false)
 const extraTopics = shallowRef<TopicOption[] | null>(null)
 const topicFilter = ref('')
 const readingTopics = ref(false)
@@ -24,6 +27,10 @@ const catalogError = ref('')
 const pending = ref(false)
 const error = ref('')
 const readError = ref('')
+const historyOpen = ref(false)
+const history = shallowRef<HistoryPage | null>(null)
+const historyLoading = ref(false)
+const historyError = ref('')
 let version = 0
 let downloadId = ''
 try { downloadId = sessionStorage.getItem(downloadKey) ?? '' } catch { /* Stay within this page. */ }
@@ -39,7 +46,7 @@ const ongoing = computed(() => ['starting', 'recording', 'stopping', 'packing'].
 const canStart = computed(() => props.task?.status === 'RUNNING' && status.value?.available && !readError.value && !ongoing.value && !!selected.value?.length)
 const states = { starting: '连接 ROS 话题…', recording: '录制中', stopping: '正在停止…', packing: '正在压缩…', ready: '录制包已生成', error: '录制未完成' }
 const href = (id: string) => `${endpoint}/${encodeURIComponent(id)}/download`
-const formatSize = (bytes: number) => `${(bytes / 1e6).toFixed(1)} MB`
+const formatSize = (bytes: number) => bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${(bytes / 1e6).toFixed(1)} MB`
 
 function rememberDownload(id: string) {
   downloadId = id
@@ -59,15 +66,39 @@ async function readTopics() {
   finally { readingTopics.value = false }
 }
 
+async function readHistory(before?: string | null) {
+  if (historyLoading.value) return
+  historyLoading.value = true
+  historyError.value = ''
+  try {
+    const query = before ? `?before=${encodeURIComponent(before)}` : ''
+    const page = await request<HistoryPage>(`${endpoint}/history${query}`)
+    if (!page) throw new Error('录制包历史响应为空')
+    history.value = before && history.value
+      ? { ...page, recordings: [...history.value.recordings, ...page.recordings] }
+      : page
+  } catch (reason) { historyError.value = (reason as Error).message }
+  finally { historyLoading.value = false }
+}
+
+function toggleHistory(event: Event) {
+  historyOpen.value = (event.currentTarget as HTMLDetailsElement).open
+  if (historyOpen.value) void readHistory()
+}
+
 async function refresh() {
   const requestVersion = version
   try {
     const data = await request<Status>(endpoint)
     if (!data || requestVersion !== version) return
+    const previous = recording.value
     status.value = data
     readError.value = ''
     if (selected.value === null) selected.value = data.topics.filter(topic => topic.default).map(topic => topic.id)
     const finished = data.recording
+    if (historyOpen.value && finished?.state === 'ready' && (finished.id !== previous?.id || previous?.state !== 'ready')) {
+      void readHistory()
+    }
     if (finished?.id === downloadId && finished.state === 'ready') {
       rememberDownload('')
       const link = document.createElement('a')
@@ -91,7 +122,7 @@ async function operate(action: 'start' | 'stop') {
     if (action === 'stop') rememberDownload(current!.id)
     const job = await request<Recording>(action === 'start' ? `${endpoint}/start` : `${endpoint}/${encodeURIComponent(current!.id)}/stop`, {
       method: 'POST',
-      ...(action === 'start' ? { body: JSON.stringify({ taskId: task!.id, topics: selected.value, name: recordingName.value, startedAt: Date.now() }) } : {}),
+      ...(action === 'start' ? { body: JSON.stringify({ taskId: task!.id, topics: selected.value, name: recordingName.value, startedAt: Date.now(), autoStop: autoStop.value }) } : {}),
     })
     if (job && status.value) {
       status.value = { ...status.value, recording: job }
@@ -116,6 +147,7 @@ onUnmounted(() => { version++; poller.stop() })
 <template>
   <section class="recording-panel" aria-label="巡检话题录制">
     <h3>巡检话题录制</h3>
+    <p v-if="status?.available && status.freeBytes != null">GOS 剩余空间 {{ formatSize(status.freeBytes) }}</p>
     <label v-if="status?.available && !ongoing" class="recording-name">
       <span>录制名称</span>
       <input v-model="recordingName" type="text" maxlength="80" :disabled="pending" autocomplete="off"
@@ -145,6 +177,10 @@ onUnmounted(() => { version++; poller.stop() })
         </template>
       </details>
     </fieldset>
+    <label v-if="status?.available && !ongoing" class="recording-option">
+      <input v-model="autoStop" type="checkbox" :disabled="pending">
+      巡检结束后自动停止并打包
+    </label>
     <p v-if="!status" role="status">正在读取录制状态</p>
     <p v-else-if="!status.available" role="status">GOS 录制服务未配置</p>
     <p v-else-if="!ongoing && task?.status !== 'RUNNING'" role="status">巡检开始运行后可以录制</p>
@@ -154,9 +190,24 @@ onUnmounted(() => { version++; poller.stop() })
       <a v-if="recording?.state === 'ready'" class="button" :href="href(recording.id)" download>下载录制包</a>
     </div>
     <p v-if="recording" role="status">{{ states[recording.state] }} · {{ formatSize(recording.bytes) }}</p>
+    <p v-if="recording?.stopReason === 'task-ended'">巡检已结束，已自动停止录制</p>
+    <p v-else-if="ongoing && recording?.autoStop">巡检结束后自动停止并打包</p>
     <p v-if="recording?.name">{{ recording.name }}{{ recording.state === 'ready' ? '.tar.gz' : '' }}</p>
     <small v-if="recording">{{ recording.topics.map((topic, index) => `${topic.label} ${recording?.counts[index] ?? 0} 条`).join(' · ') }}</small>
     <p v-if="error || readError || recording?.error" role="alert">{{ error || readError || recording?.error }}</p>
+    <details v-if="status?.available" @toggle="toggleHistory">
+      <summary>历史录制包</summary>
+      <ul v-if="history?.recordings.length" class="recording-history">
+        <li v-for="item in history.recordings" :key="item.id">
+          <a :href="href(item.id)" download>{{ item.filename }}</a>
+          <small>{{ formatSize(item.bytes) }}</small>
+        </li>
+      </ul>
+      <p v-if="historyLoading" role="status">正在读取录制历史</p>
+      <p v-else-if="historyError" role="alert">{{ historyError }}</p>
+      <p v-else-if="history?.recordings.length === 0">暂无历史录制包</p>
+      <button v-if="history?.nextBefore" type="button" class="button" :disabled="historyLoading" @click="readHistory(history.nextBefore)">加载更早的录制包</button>
+    </details>
   </section>
 </template>
 
@@ -171,10 +222,14 @@ legend { margin-bottom: 4px; font-size: 12px; color: var(--muted); }
 .recording-panel input { flex: none; }
 .recording-topic { font-size: 12px; }
 .recording-topic small { font-size: 10px; }
+.recording-option { font-size: 12px; }
 .recording-name span { flex: none; font-size: 12px; }
 .recording-name input { flex: 1; min-width: 0; min-height: 30px; padding: 4px 6px; border: 1px solid var(--field-line); border-radius: 5px; background: var(--inset); color: var(--text); }
 .recording-panel summary { cursor: pointer; font-size: 12px; }
 .recording-panel input[type="search"] { width: 100%; margin: 4px 0; }
 .recording-topic-list { max-height: 160px; overflow: auto; }
+.recording-history { display: grid; gap: 6px; max-height: 160px; overflow: auto; margin: 6px 0; padding: 0; list-style: none; }
+.recording-history li { display: grid; gap: 2px; }
+.recording-history a { font-size: 12px; color: var(--accent); overflow-wrap: anywhere; }
 .recording-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 </style>

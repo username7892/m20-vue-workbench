@@ -22,7 +22,7 @@ const props = defineProps({
   relocationBlock: String,
   routeStatus: String,
   patrol: Object,
-  patrolBlock: String,
+  patrolPreflight: Object,
   mappingControls: Object,
 })
 
@@ -31,6 +31,7 @@ const emit = defineEmits([
   'start-map', 'save-map', 'move', 'release', 'live-destination', 'retry-patrol', 'patrol-control',
   'apply-saved-map', 'release-map-operation', 'refresh-map-status',
   'review-pending-launch', 'dismiss-pending-launch',
+  'patrol-action', 'refresh-patrol',
 ])
 
 const deckId = useId()
@@ -73,6 +74,32 @@ const liveMappingBlock = computed(() => props.mappingControls
 const canMove = computed(() => props.connected && props.localized && !workLocked.value && !props.picking && !props.emergency && !props.archivePreview)
 const canUseWasd = computed(() => props.keyboardEnabled && tab.value === 'manual' && canMove.value)
 const format = (value) => value.toFixed(2)
+const activeTask = computed(() => props.patrol?.active)
+const runningProgress = computed(() => {
+  const task = activeTask.value
+  const total = Number.isInteger(task?.totalPoints) && task.totalPoints > 0 ? task.totalPoints : 0
+  if (!total || !Number.isInteger(task.completedPoints)) return null
+  const completed = Math.max(0, Math.min(total, task.completedPoints))
+  const point = Number.isInteger(task.currentPointIndex) && task.currentPointIndex >= 0 && task.currentPointIndex < total
+    ? task.currentPointIndex + 1 : null
+  return { completed, total, point }
+})
+const preflightActionLabel = computed(() => ({
+  refresh: props.patrol?.preflightRefreshing ? '正在刷新…' : '刷新巡检状态',
+  relocate: '地图点选重定位', 'exit-relocation': '退出重定位点选', routes: '配置巡检路线',
+  mapping: '查看建图状态', details: '核对操作状态',
+})[props.patrolPreflight?.action])
+
+function handlePreflightAction() {
+  switch (props.patrolPreflight?.action) {
+    case 'refresh': emit('refresh-patrol'); break
+    case 'relocate':
+    case 'exit-relocation': emit('pick-pose'); break
+    case 'routes': emit('configure-routes'); break
+    case 'mapping': goTo('mapping', true); break
+    case 'details': emit('patrol-control'); break
+  }
+}
 
 const navigationHint = computed(() => {
   if (props.archivePreview) {
@@ -287,12 +314,42 @@ onBeforeUnmount(() => {
             <p v-if="routeStatus && routes.length" class="deck-hint" role="status">{{ routeStatus }}</p>
           </div>
         </div>
-        <button type="button" class="deck-btn deck-primary" :disabled="!routeId || !!patrolBlock || !!patrol?.busy" @click="emit('start-route')">
-          {{ patrol?.checking ? '正在启动…' : '开始巡检' }}
-        </button>
+        <section v-if="activeTask" class="deck-block patrol-active" aria-label="当前巡检" data-testid="patrol-active">
+          <div class="block-head"><h3>{{ activeTask.route?.name || '当前巡检' }}</h3><span class="deck-status" role="status">{{ patrol.taskStatus }}</span></div>
+          <div v-if="runningProgress" class="patrol-progress" data-testid="patrol-progress">
+            <progress aria-label="巡检点位进度" :value="runningProgress.completed" :max="runningProgress.total" />
+            <span>已完成 {{ runningProgress.completed }} / {{ runningProgress.total }} 点<span v-if="runningProgress.point !== null"> · 当前第 {{ runningProgress.point }} 点</span></span>
+          </div>
+          <div class="deck-pair">
+            <button v-if="activeTask.status === 'PAUSED'" type="button" class="deck-btn deck-primary" data-testid="patrol-resume"
+              :disabled="!!patrol.actionBlock('resume')" @click="emit('patrol-action', 'resume')">{{ patrol.acting === 'resume' ? '正在继续…' : '继续' }}</button>
+            <button v-else type="button" class="deck-btn" data-testid="patrol-pause"
+              :disabled="!!patrol.actionBlock('pause')" @click="emit('patrol-action', 'pause')">{{ patrol.acting === 'pause' ? '正在暂停…' : '暂停' }}</button>
+            <button type="button" class="deck-btn deck-stop" data-testid="patrol-cancel"
+              :disabled="!!patrol.actionBlock('cancel')" @click="emit('patrol-action', 'cancel')">{{ patrol.acting === 'cancel' ? '正在取消…' : '取消巡检' }}</button>
+          </div>
+          <p v-if="activeTask.holdGuidance" class="deck-hint" role="status">{{ activeTask.holdGuidance }}</p>
+          <p v-if="patrol.actionBlock(activeTask.status === 'PAUSED' ? 'resume' : 'cancel')" class="deck-hint" role="status">
+            {{ patrol.actionBlock(activeTask.status === 'PAUSED' ? 'resume' : 'cancel') }}
+          </p>
+          <button v-if="!patrol.busy && patrol.actionBlock('cancel').includes('刷新巡检状态')" class="deck-btn" type="button"
+            :disabled="patrol.preflightRefreshing" @click="emit('refresh-patrol')">刷新巡检状态</button>
+        </section>
+        <template v-else>
+          <p v-if="patrol?.taskForDisplay && (!routeId || patrol.taskForDisplay.route?.id === routeId)" class="deck-hint" role="status">
+            {{ patrol.taskForDisplay.route?.name || '上次巡检' }} · {{ patrol.taskStatus }}
+          </p>
+          <button type="button" class="deck-btn deck-primary" :disabled="!routeId || !!patrolPreflight || !!patrol?.busy || !!patrol?.preflightRefreshing" @click="emit('start-route')">
+            {{ patrol?.checking ? '正在启动…' : '开始巡检' }}
+          </button>
+          <div v-if="patrolPreflight" class="patrol-preflight" data-testid="patrol-preflight">
+            <p class="deck-hint" role="status">{{ patrolPreflight.reason }}</p>
+            <button v-if="preflightActionLabel" type="button" class="deck-btn" data-testid="patrol-preflight-action"
+              :disabled="patrol?.preflightRefreshing" @click="handlePreflightAction">{{ preflightActionLabel }}</button>
+          </div>
+        </template>
         <p v-if="patrol?.feedback" class="deck-hint" role="alert">{{ patrol.feedback }}</p>
-        <p v-else-if="patrolBlock && routeId" class="deck-hint" role="status">{{ patrolBlock }}</p>
-        <div v-if="patrol?.active || patrol?.pending || patrol?.dockNeedsReadback || routeId && patrolBlock?.includes('充电')" class="deck-pair">
+        <div v-if="activeTask || patrol?.pending || patrol?.dockNeedsReadback && patrolPreflight?.action !== 'details'" class="deck-pair">
           <button type="button" class="deck-btn" @click="emit('patrol-control')">巡检控制</button>
           <button v-if="patrol?.pending?.mapKey && !patrol.checking" type="button" class="deck-btn" :disabled="!!patrol.retryBlock"
             :title="patrol.retryBlock" @click="emit('retry-patrol')">核对 / 重试原请求</button>
@@ -576,6 +633,11 @@ onBeforeUnmount(() => {
   outline-offset: 2px;
 }
 .deck-hint { margin: 0; color: var(--deck-dim); font-size: 12px; line-height: 1.5; }
+.patrol-active h3 { overflow-wrap: anywhere; }
+.patrol-progress { display: grid; gap: 4px; color: var(--deck-dim); font-size: 12px; }
+.patrol-progress progress { width: 100%; height: 6px; accent-color: var(--deck-accent); }
+.patrol-preflight { display: flex; flex-wrap: wrap; gap: 5px 8px; align-items: center; }
+.patrol-preflight .deck-btn { min-height: 26px; padding: 3px 6px; }
 .pose-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

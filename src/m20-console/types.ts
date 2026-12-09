@@ -7,7 +7,7 @@ export interface Route { id: string; name: string; version: number; points: Poin
 export interface RouteMapBinding { routeId: string; mapKey: string; routeVersion: number }
 export interface MapSession {mapping:boolean}
 export interface PatrolSchedule {routeId:string|null;routeVersion:number|null;intervalSeconds:number;enabled:boolean;state:string;nextRunAt:string|null;lastTaskId:string|null;reason:string|null}
-export interface Task { id: string; status: string; route: Route; completedPoints: number; totalPoints: number; currentPointIndex: number; events: string[]; failureCode?: string; holdReason?: string; holdGuidance?: string; startPhase?: string; pointTaskPhase?: string; scanProgress?:{diagnostic?:string}; navigation?: { phase: string; status: string; updatedAt: string;value?:number;rawErrorCode?:string|null } }
+export interface Task { id: string; status: string; route: Route; completedPoints: number; totalPoints: number; currentPointIndex: number; events: string[]; failureCode?: string; holdReason?: string; holdGuidance?: string; startPhase?: string; pointTaskPhase?: string; returningToDock?: boolean; scanProgress?:{diagnostic?:string}; navigation?: { phase: string; status: string; updatedAt: string;value?:number;rawErrorCode?:string|null } }
 export interface MapMetadata { width: number; height: number; resolution: number; originX: number; originY: number; originYaw: number; stale?: boolean; observedAt?: string }
 export interface MapOption { id: string; selected: boolean; active: boolean }
 export interface Video { enabled: boolean; cameras: { id: string; name: string; playerUrl: string }[] }
