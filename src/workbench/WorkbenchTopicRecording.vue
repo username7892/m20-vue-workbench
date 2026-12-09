@@ -6,7 +6,7 @@ import type { Task } from '../m20-console/types'
 
 interface TopicOption { id: string; label: string; name: string; source: string; default?: boolean }
 interface Recording {
-  id: string; state: 'starting' | 'recording' | 'stopping' | 'packing' | 'ready' | 'error'
+  id: string; name?: string; state: 'starting' | 'recording' | 'stopping' | 'packing' | 'ready' | 'error'
   topics: TopicOption[]; counts: number[]; bytes: number; error: string
 }
 interface Status { available: boolean; topics: TopicOption[]; recording: Recording | null }
@@ -16,6 +16,7 @@ const endpoint = '/api/workbench/topic-recordings'
 const downloadKey = 'm20-topic-recording-download'
 const status = shallowRef<Status | null>(null)
 const selected = ref<string[] | null>(null)
+const recordingName = ref('')
 const extraTopics = shallowRef<TopicOption[] | null>(null)
 const topicFilter = ref('')
 const readingTopics = ref(false)
@@ -85,11 +86,14 @@ async function operate(action: 'start' | 'stop') {
     if (action === 'stop') rememberDownload(current!.id)
     const job = await request<Recording>(action === 'start' ? `${endpoint}/start` : `${endpoint}/${encodeURIComponent(current!.id)}/stop`, {
       method: 'POST',
-      ...(action === 'start' ? { body: JSON.stringify({ taskId: task!.id, topics: selected.value }) } : {}),
+      ...(action === 'start' ? { body: JSON.stringify({ taskId: task!.id, topics: selected.value, name: recordingName.value, startedAt: Date.now() }) } : {}),
     })
     if (job && status.value) {
       status.value = { ...status.value, recording: job }
-      if (action === 'start') rememberDownload(job.id)
+      if (action === 'start') {
+        rememberDownload(job.id)
+        recordingName.value = ''
+      }
     }
   } catch (reason) { error.value = (reason as Error).message }
   finally {
@@ -107,6 +111,11 @@ onUnmounted(() => { version++; poller.stop() })
 <template>
   <section class="recording-panel" aria-label="巡检话题录制">
     <h3>巡检话题录制</h3>
+    <label v-if="status?.available && !ongoing" class="recording-name">
+      <span>录制名称</span>
+      <input v-model="recordingName" type="text" maxlength="80" :disabled="pending" autocomplete="off"
+        placeholder="留空用地图名＋路线名＋时间">
+    </label>
     <fieldset v-if="status?.available" :disabled="ongoing || pending">
       <legend>选择 topic</legend>
       <label v-for="topic in status.topics" :key="topic.id">
@@ -140,6 +149,7 @@ onUnmounted(() => { version++; poller.stop() })
       <a v-if="recording?.state === 'ready'" class="button" :href="href(recording.id)" download>下载录制包</a>
     </div>
     <p v-if="recording" role="status">{{ states[recording.state] }} · {{ formatSize(recording.bytes) }}</p>
+    <p v-if="recording?.name">{{ recording.name }}{{ recording.state === 'ready' ? '.tar.gz' : '' }}</p>
     <small v-if="recording">{{ recording.topics.map((topic, index) => `${topic.label} ${recording?.counts[index] ?? 0} 条`).join(' · ') }}</small>
     <p v-if="error || readError || recording?.error" role="alert">{{ error || readError || recording?.error }}</p>
   </section>
@@ -154,6 +164,8 @@ fieldset { min-width: 0; padding: 0; margin: 0; border: 0; }
 legend { margin-bottom: 4px; font-size: 12px; color: var(--muted); }
 .recording-panel label { display: flex; align-items: center; gap: 6px; min-height: 26px; }
 .recording-panel input { flex: none; }
+.recording-name span { flex: none; font-size: 12px; }
+.recording-name input { flex: 1; min-width: 0; min-height: 30px; padding: 4px 6px; border: 1px solid var(--field-line); border-radius: 5px; background: var(--inset); color: var(--text); }
 .recording-panel summary { cursor: pointer; font-size: 12px; }
 .recording-panel input[type="search"] { width: 100%; margin: 4px 0; }
 .recording-topic-list { max-height: 160px; overflow: auto; }

@@ -23,6 +23,14 @@ test('recording downloads work from the default hidden directory layout', async 
     assert.equal(response.status, 200)
     assert.equal(response.headers.get('content-disposition'), `attachment; filename="${file}"`)
     assert.equal(await response.text(), 'recording archive')
+
+    const name = '东海地图_三楼巡检_20261209-153000'
+    await writeFile(join(root, id, 'state.json'), JSON.stringify({ id, name }))
+    await writeFile(join(root, id, name + '.tar.gz'), 'named recording archive')
+    const named = await fetch(`http://127.0.0.1:${server.address().port}/${id}/download`)
+    assert.equal(named.status, 200)
+    assert.ok(named.headers.get('content-disposition').includes(`filename*=UTF-8''${encodeURIComponent(name + '.tar.gz')}`))
+    assert.equal(await named.text(), 'named recording archive')
   } finally {
     server.close()
     await rm(temporary, { recursive: true, force: true })

@@ -14,6 +14,11 @@ const defaultDirectory = fileURLToPath(new URL('../.m20-topic-recordings/', impo
 const profilePath = new URL('./m20RosProfile.sh', import.meta.url)
 const catalogPath = new URL('./listM20RecordingTopics.py', import.meta.url)
 const idPattern = /^[a-z0-9]+-[a-f0-9-]{36}$/
+const invalidName = /[<>:"/\\|?*\u0000-\u001f\u007f]/u
+const recordingTime = new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
+  hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+})
 const topicOptions = [
   { id: 'cloud', label: '降采样点云', name: '/workbench/aligned_points_voxel', source: '/ALIGNED_POINTS', type: 'sensor_msgs/msg/PointCloud2', voxelize: true, default: true },
   { id: 'odom', label: '里程计', name: '/ODOM', type: 'nav_msgs/msg/Odometry', default: true },
@@ -23,13 +28,37 @@ const topicOptions = [
   { id: 'rtk-xyz', label: 'RTK XYZ 定位', name: '/FIBOCOM/net_rtk/bestxyz', type: 'fibocom_msgs/msg/FibocomRtkbestxyz' },
 ].map(topic => ({ ...topic, source: topic.source ?? topic.name }))
 
+function validRecordingName(name) {
+  return typeof name === 'string' && name.length > 0 && !name.startsWith('.') && name.isWellFormed()
+    && !invalidName.test(name) && Buffer.byteLength(name) <= 240
+}
+
+function namePart(value, fallback) {
+  if (typeof value !== 'string') return fallback
+  const cleaned = value.toWellFormed().replace(new RegExp(invalidName.source, 'gu'), '_').replace(/^[.\s]+|[.\s]+$/gu, '')
+  let part = '', bytes = 0
+  for (const character of cleaned) {
+    bytes += Buffer.byteLength(character)
+    if (bytes > 108) break
+    part += character
+  }
+  return part || fallback
+}
+
+function defaultRecordingName(mapName, routeName, startedAt) {
+  const { year, month, day, hour, minute, second } = Object.fromEntries(
+    recordingTime.formatToParts(startedAt).map(part => [part.type, part.value]),
+  )
+  return `${namePart(mapName, '未识别地图')}_${namePart(routeName, '未命名路线')}_${year}${month}${day}-${hour}${minute}${second}`
+}
+
 export function createM20TopicRecording(env, backend) {
   const router = express.Router()
   const ssh = m20NosSshArgs(env)
   const root = resolve(env.M20_RECORDINGS_DIRECTORY || defaultDirectory)
-  const archiveName = id => `patrol-${id}.tar.gz`
+  const archiveName = ({ id, name }) => validRecordingName(name) ? `${name}.tar.gz` : `patrol-${id}.tar.gz`
   const directory = id => join(root, id)
-  const archive = id => join(directory(id), archiveName(id))
+  const archive = job => join(directory(job.id), archiveName(job))
   const busy = job => ['starting', 'recording', 'stopping', 'packing'].includes(job?.state)
   let latest = null, worker = null, loading, starting = false, catalog = [], discovering
 
@@ -61,10 +90,18 @@ export function createM20TopicRecording(env, backend) {
     await rename(stateFile + '.tmp', stateFile)
   }
 
+  async function readJob(id) {
+    const state = await readFile(join(directory(id), 'state.json'), 'utf8').catch(error => {
+      if (error.code !== 'ENOENT') throw error
+      return null
+    })
+    return state ? JSON.parse(state) : null
+  }
+
   async function finish(job, error = '') {
     job.state = 'packing'
     job.error = error
-    const output = archive(job.id)
+    const output = archive(job)
     const bag = join(directory(job.id), 'bag')
     try {
       const existing = await stat(output).catch(() => null)
@@ -93,9 +130,8 @@ export function createM20TopicRecording(env, backend) {
       await mkdir(root, { recursive: true, mode: 0o750 })
       const ids = (await readdir(root)).filter(id => idPattern.test(id)).sort().reverse()
       for (const id of ids) {
-        const state = await readFile(join(directory(id), 'state.json'), 'utf8').catch(() => null)
-        if (!state) continue
-        latest = JSON.parse(state)
+        latest = await readJob(id)
+        if (!latest) continue
         if (busy(latest)) void finish(latest, '录制服务重启，已尝试打包此前写入的数据')
         break
       }
@@ -119,10 +155,14 @@ export function createM20TopicRecording(env, backend) {
 
   router.post('/start', express.json({ limit: '8kb' }), async (req, res) => {
     if (!ssh || !backend) return fail(res, 503, '录制服务未配置')
-    const { taskId, topics: ids } = req.body ?? {}
+    const { taskId, topics: ids, name: inputName, startedAt: clientTime } = req.body ?? {}
     const availableTopics = [...topicOptions, ...catalog]
     if (typeof taskId !== 'string' || !taskId || !Array.isArray(ids) || !ids.length || ids.length > 32
       || ids.some(id => !availableTopics.some(topic => topic.id === id))) return fail(res, 400, '请选择巡检任务和要录制的话题（最多 32 项）')
+    const customName = typeof inputName === 'string' ? inputName.trim() : ''
+    if ((inputName !== undefined && typeof inputName !== 'string') || (customName && !validRecordingName(customName))) {
+      return fail(res, 400, '录制名称不能以点开头、含文件名禁用字符或超过 240 字节')
+    }
     await load()
     if (starting || busy(latest)) return fail(res, 409, '已有录制正在进行')
     starting = true
@@ -135,7 +175,15 @@ export function createM20TopicRecording(env, backend) {
       if (bavail * bsize <= 128 * 1024 * 1024) return fail(res, 507, 'GOS 剩余空间不足，无法开始录制')
       const topics = availableTopics.filter(topic => ids.includes(topic.id))
       const id = `${Date.now().toString(36)}-${randomUUID()}`
-      const job = { id, taskId, topics, counts: topics.map(() => 0), bytes: 0, state: 'starting', startedAt: Date.now(), error: '' }
+      const startedAt = Number.isSafeInteger(clientTime) && clientTime >= Date.UTC(2000, 0, 1) && clientTime < Date.UTC(2100, 0, 1) ? clientTime : Date.now()
+      let name = customName
+      if (!name) {
+        const active = await fetch(new URL('/api/map/available', backend), { signal: AbortSignal.timeout(2500) })
+          .then(async res => res.ok ? (await res.json()).filter(map => map.active) : [])
+          .catch(() => [])
+        name = defaultRecordingName(active.length === 1 ? active[0].id : null, task.route?.name, startedAt)
+      }
+      const job = { id, taskId, name, topics, counts: topics.map(() => 0), bytes: 0, state: 'starting', startedAt, error: '' }
       const bag = join(directory(id), 'bag')
       await mkdir(bag, { recursive: true, mode: 0o750 })
       await save(job)
@@ -174,10 +222,11 @@ export function createM20TopicRecording(env, backend) {
     res.status(202).json(job)
   })
 
-  router.get('/:id/download', (req, res, next) => {
+  router.get('/:id/download', async (req, res, next) => {
     const { id } = req.params
     if (!idPattern.test(id)) return fail(res, 404, '没有找到录制包')
-    res.set('Cache-Control', 'no-store').download(archive(id), archiveName(id), { dotfiles: 'allow' }, err => {
+    const job = { id, name: (await readJob(id))?.name }
+    res.set('Cache-Control', 'no-store').download(archive(job), archiveName(job), { dotfiles: 'allow' }, err => {
       if (err && !res.headersSent) {
         if (err.code === 'ENOENT') fail(res, 404, '录制包尚未生成')
         else next(err)
