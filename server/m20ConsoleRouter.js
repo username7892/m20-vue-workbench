@@ -92,6 +92,10 @@ function allowlistedProxy(upstream, scope, allowedPaths, unconfigured) {
 
 export function createM20ConsoleRouter(env = process.env) {
   const backend = backendOrigin(env.M20_BACKEND_URL || env.VITE_API_TARGET)
+  const legacyOrigin = backend && new URL(backend)
+  if (legacyOrigin && env.M20_LISTEN_HOST && ['127.0.0.1', 'localhost', '[::1]'].includes(legacyOrigin.hostname)) {
+    legacyOrigin.hostname = env.M20_LISTEN_HOST
+  }
   const detection = backendOrigin(env.M20_DETECTION_URL, 'M20_DETECTION_URL')
   const lowlightMedia = backendOrigin(env.M20_LOWLIGHT_WEBRTC_ORIGIN, 'M20_LOWLIGHT_WEBRTC_ORIGIN')
   const router = express.Router({ caseSensitive: true })
@@ -142,8 +146,8 @@ export function createM20ConsoleRouter(env = process.env) {
   router.use('/legacy-open', (req, res) => {
     if (!legacyPages.has(req.url.split('?')[0])) return failure(res, 404, '旧控制台页面不存在')
     if (req.method !== 'GET' && req.method !== 'HEAD') return failure(res, 405, '旧控制台链接仅支持访问网页')
-    if (!backend) return failure(res, 503, 'M20 后端未配置，请设置 M20_BACKEND_URL')
-    return res.redirect(302, new URL(req.url, backend).href)
+    if (!legacyOrigin) return failure(res, 503, 'M20 后端未配置，请设置 M20_BACKEND_URL')
+    return res.redirect(302, new URL(req.url, legacyOrigin).href)
   })
   return router
 }

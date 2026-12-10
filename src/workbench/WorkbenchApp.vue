@@ -89,7 +89,8 @@ const systemAppearance = ref(systemColorScheme.matches ? 'dark' : 'light')
 const appearance = computed(() => appearancePreference.value === 'system' ? systemAppearance.value : appearancePreference.value)
 const activeSection = ref(sectionFromLocation())
 const realWorkbench = computed(() => activeSection.value === 'workbench')
-const videoRecordingDestination = ref(null)
+const recordingDestination = ref(null)
+const recordingVisible = computed(() => realWorkbench.value && Boolean(recordingDestination.value))
 const odometry = useWorkbenchOdometry(realWorkbench)
 const realRobot = ref(null)
 const liveDeck = ref(null)
@@ -835,8 +836,7 @@ function setLayer(id, checked) {
                 :last-patrol="lastPatrol" @patrol-change="lastPatrol = $event" @switching-change="mapSwitching = $event" />
             </template>
             <template #topic-recording>
-              <WorkbenchTopicRecording :task="livePatrol?.active" />
-              <div ref="videoRecordingDestination"></div>
+              <div ref="recordingDestination" style="display: contents"></div>
             </template>
           </ControlDeck>
           <WorkbenchRobotStatus v-if="realWorkbench" :odometry="odometry" @telemetry="realRobot = $event" />
@@ -872,8 +872,11 @@ function setLayer(id, checked) {
         </aside>
       </div>
 
-      <Teleport :to="videoRecordingDestination" :disabled="!videoRecordingDestination">
-        <WorkbenchVideoRecording :visible="realWorkbench && Boolean(videoRecordingDestination)" />
+      <Teleport :to="recordingDestination" :disabled="!recordingDestination">
+        <WorkbenchTopicRecording :task="livePatrol?.active" :visible="recordingVisible" />
+        <div v-show="recordingVisible">
+          <WorkbenchVideoRecording :visible="recordingVisible" />
+        </div>
       </Teleport>
 
       <div v-if="currentPageTabs || currentLegacyLinks" class="business-navigation">

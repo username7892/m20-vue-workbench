@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, shallowRef } from 'vue'
-import { request } from '../m20-console/api'
+import { HttpError, request } from '../m20-console/api'
 import { createPoller } from '../m20-console/polling'
 import type { Task } from '../m20-console/types'
 
@@ -13,7 +13,7 @@ interface Status { available: boolean; topics: TopicOption[]; recording: Recordi
 interface Archive { id: string; filename: string; bytes: number }
 interface HistoryPage { recordings: Archive[]; nextBefore: string | null }
 
-const props = defineProps<{ task?: Task | null }>()
+const props = defineProps<{ task?: Task | null; visible: boolean }>()
 const endpoint = '/api/workbench/topic-recordings'
 const downloadKey = 'm20-topic-recording-download'
 const status = shallowRef<Status | null>(null)
@@ -50,7 +50,36 @@ const formatSize = (bytes: number) => bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)
 
 function rememberDownload(id: string) {
   downloadId = id
-  try { sessionStorage.setItem(downloadKey, id) } catch { /* Stay within this page. */ }
+  try {
+    if (id) sessionStorage.setItem(downloadKey, id)
+    else sessionStorage.removeItem(downloadKey)
+  } catch { /* Stay within this page. */ }
+}
+
+function downloadArchive(id: string) {
+  rememberDownload('')
+  const link = document.createElement('a')
+  link.href = href(id)
+  link.download = ''
+  link.click()
+}
+
+async function checkDownload(current: Recording | null, requestVersion: number) {
+  const id = downloadId
+  if (!id) return
+  if (current?.id === id) {
+    if (current.state === 'ready') downloadArchive(id)
+    else if (current.state === 'error') rememberDownload('')
+    return
+  }
+  try {
+    await request(href(id), { method: 'HEAD' }, 5000)
+    if (version === requestVersion && downloadId === id) downloadArchive(id)
+  } catch (reason) {
+    if (reason instanceof HttpError && reason.status === 404 && version === requestVersion && downloadId === id) {
+      rememberDownload('')
+    }
+  }
 }
 
 async function readTopics() {
@@ -87,6 +116,7 @@ function toggleHistory(event: Event) {
 }
 
 async function refresh() {
+  if (!props.visible && !downloadId) return
   const requestVersion = version
   try {
     const data = await request<Status>(endpoint)
@@ -99,13 +129,7 @@ async function refresh() {
     if (historyOpen.value && finished?.state === 'ready' && (finished.id !== previous?.id || previous?.state !== 'ready')) {
       void readHistory()
     }
-    if (finished?.id === downloadId && finished.state === 'ready') {
-      rememberDownload('')
-      const link = document.createElement('a')
-      link.href = href(finished.id)
-      link.download = ''
-      link.click()
-    }
+    if (data.available) await checkDownload(finished, requestVersion)
   } catch (reason) { if (requestVersion === version) readError.value = (reason as Error).message }
 }
 
@@ -145,7 +169,7 @@ onUnmounted(() => { version++; poller.stop() })
 </script>
 
 <template>
-  <section class="recording-panel" aria-label="巡检话题录制">
+  <section v-show="visible" class="recording-panel" aria-label="巡检话题录制">
     <h3>巡检话题录制</h3>
     <p v-if="status?.available && status.freeBytes != null">GOS 剩余空间 {{ formatSize(status.freeBytes) }}</p>
     <label v-if="status?.available && !ongoing" class="recording-name">

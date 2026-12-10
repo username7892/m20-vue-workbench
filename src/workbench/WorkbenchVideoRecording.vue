@@ -86,25 +86,44 @@ function rememberDownload(id: string) {
   } catch { /* Stay within this page. */ }
 }
 
-function accept(data: Status) {
+function downloadArchive(href: string, name = '') {
+  rememberDownload('')
+  const link = document.createElement('a')
+  link.href = href
+  link.download = name
+  link.click()
+}
+
+async function checkPreviousDownload(id: string, requestVersion: number) {
+  const href = `${endpoint}/${encodeURIComponent(id)}/download`
+  try {
+    await request(href, { method: 'HEAD', signal: controller.signal }, 5000)
+    if (version === requestVersion && downloadId === id && !controller.signal.aborted) downloadArchive(href)
+  } catch (error) {
+    if (error instanceof HttpError && error.status === 404 && version === requestVersion && downloadId === id) {
+      rememberDownload('')
+    }
+  }
+}
+
+async function accept(data: Status, requestVersion: number) {
   if (recording.value?.id !== data.recording?.id || recording.value?.state !== data.recording?.state) {
     actionError.value = ''
   }
   status.value = data
   readError.value = ''
   const job = data.recording
-  if (!downloadId || !job) return
-  if (job.id !== downloadId || job.state === 'error') {
+  if (!downloadId || !data.available) return
+  if (!job || job.id !== downloadId) {
+    await checkPreviousDownload(downloadId, requestVersion)
+    return
+  }
+  if (job.state === 'error') {
     rememberDownload('')
     return
   }
   const href = recordingLink(job)
-  if (!href) return
-  rememberDownload('')
-  const link = document.createElement('a')
-  link.href = href
-  link.download = job.downloadName ?? ''
-  link.click()
+  if (href) downloadArchive(href, job.downloadName)
 }
 
 async function refresh() {
@@ -113,7 +132,7 @@ async function refresh() {
   try {
     const data = await request<Status>(endpoint, { signal: controller.signal })
     if (!data) throw new Error('录像状态响应为空')
-    if (readVersion === version && !controller.signal.aborted) accept(data)
+    if (readVersion === version && !controller.signal.aborted) await accept(data, readVersion)
   } catch (error) {
     if (readVersion === version && !controller.signal.aborted) readError.value = (error as Error).message
   }
@@ -135,7 +154,7 @@ async function operate() {
       body: JSON.stringify(payload),
     })
     if (!data) throw new Error('录像请求未返回状态，正在重新读取')
-    if (!controller.signal.aborted) accept(data)
+    if (!controller.signal.aborted) await accept(data, version)
   } catch (error) {
     if (controller.signal.aborted) return
     if (action === 'stop' && error instanceof HttpError && error.status < 500) rememberDownload('')

@@ -18,9 +18,18 @@ const props = defineProps({ pose: Object, appearance: String, cloudStyle: String
   catalogError: String, changingMap: Boolean, picking: Boolean, draftPose: Object, route: Array, mapping: Boolean, mappingName: String })
 const emit = defineEmits(['pose-picked'])
 const activeMapId = computed(() => props.activeMapId)
-const assets = shallowRef(null)
-const loaded = ref(false)
-const assetErrors = ref([])
+const gridResult = shallowRef(null)
+const cloudResult = shallowRef(null)
+const gridAsset = computed(() => gridResult.value?.data)
+const assets = computed(() => {
+  const grid = gridAsset.value
+  const cloud = cloudResult.value?.data
+  if (grid) return { ...grid, points: cloud?.points }
+  if (!cloud) return null
+  const { points, bounds } = cloud
+  return { map: { id: cloudResult.value.id, archived: true, originX: bounds.minX, originY: bounds.minY, originYaw: 0,
+    width: Math.max(1, bounds.maxX - bounds.minX), height: Math.max(1, bounds.maxY - bounds.minY) }, points }
+})
 const reload = ref(0)
 const stage = ref(null)
 const cursor = ref(null)
@@ -35,6 +44,7 @@ const cameras = shallowRef([])
 const layers3D = ref({ grid: true, plan: true, cloud: true, robot: true, route: true, liveScan: false, clipTop: false })
 const layers2D = ref({ grid: true, plan: true, cloud: false, robot: true, clean: true, route: true })
 const rasterView = computed(() => props.mode === 'raster')
+const assetErrors = computed(() => [gridResult.value?.error, !rasterView.value && cloudResult.value?.error].filter(Boolean))
 const mappingPreview = computed(() => props.mapping && !rasterView.value)
 const radarMap = { id: 'mapping-lidar', archived: true, originX: -8, originY: -8, originYaw: 0, width: 16, height: 16 }
 const viewMap = computed(() => mappingPreview.value ? radarMap : assets.value?.map)
@@ -54,7 +64,7 @@ const hideGround = computed({
 })
 const groundLimit = ref(-0.10)
 const scanPointSize = ref(4)
-const scanSource = ref('lidar')
+const scanSource = ref('aligned')
 const clipTop = computed(() => !rasterView.value && layers3D.value.clipTop)
 const scanEnabled = computed(() => props.mapping || (!rasterView.value && ready.value && layers3D.value.liveScan && !props.catalogError && !props.changingMap))
 const scanMapId = computed(() => props.mapping ? '' : activeMapId.value)
@@ -78,8 +88,9 @@ const patrolColors = computed(() => occupancyAppearance(props.appearance))
 const visitedCount = computed(() => props.route?.filter(point => point.visited).length ?? 0)
 const gridSize = computed(() => assets.value?.raster ? `${assets.value.map.widthCells} × ${assets.value.map.heightCells}` : '')
 const relocationMap = computed(() => {
-  if (!assets.value?.raster || assets.value.map.id !== activeMapId.value) return null
-  const { id, widthCells, heightCells, resolution, originX, originY, originYaw } = assets.value.map
+  const map = gridAsset.value?.map
+  if (!map || map.id !== activeMapId.value) return null
+  const { id, widthCells, heightCells, resolution, originX, originY, originYaw } = map
   return { id, metadata: { width: widthCells, height: heightCells, resolution, originX, originY, originYaw } }
 })
 defineExpose({ gridSize, relocationMap })
@@ -150,37 +161,35 @@ watch([() => props.pose?.mapId, () => props.pose?.mapRevision], ([id, revision])
   lastRevision = { id, revision }
 }, { immediate: true })
 
-watch([activeMapId, reload], async ([id], _, onCleanup) => {
-  assets.value = null
-  loaded.value = false
-  assetErrors.value = []
+watch([activeMapId, reload], ([id], _, onCleanup) => {
+  gridResult.value = null
+  cloudResult.value = null
   cursor.value = null
   following.value = false
   top.value = false
   if (!id) return
   const controller = new AbortController()
   onCleanup(() => controller.abort())
-  const [grid, cloud] = await Promise.allSettled([
-    readMapGrid(id, controller.signal, true),
-    readMapPointCloud(id, controller.signal, true),
-  ])
-  if (controller.signal.aborted) return
-  if (grid.status === 'fulfilled') {
-    assets.value = { ...grid.value, points: cloud.status === 'fulfilled' ? cloud.value.points : undefined }
-  } else if (cloud.status === 'fulfilled') {
-    const { points, bounds } = cloud.value
-    assets.value = { map: { id, archived: true, originX: bounds.minX, originY: bounds.minY, originYaw: 0,
-      width: Math.max(1, bounds.maxX - bounds.minX), height: Math.max(1, bounds.maxY - bounds.minY) }, points }
+  async function load(read, result) {
+    try {
+      const data = await read(id, controller.signal, true)
+      if (!controller.signal.aborted) result.value = { id, data }
+    } catch (error) {
+      if (!controller.signal.aborted) result.value = { error: error instanceof Error ? error.message : String(error) }
+    }
   }
-  assetErrors.value = [grid, cloud].flatMap(result => result.status === 'rejected' ? [result.reason.message] : [])
-  loaded.value = true
+  void load(readMapGrid, gridResult)
+  void load(readMapPointCloud, cloudResult)
 }, { immediate: true })
 
 const message = computed(() => {
   if (mappingPreview.value) return ''
   if (!activeMapId.value) return props.catalogError || '正在读取机器人活动地图…'
-  if (!loaded.value) return '正在读取活动地图的栅格与点云…'
-  return assetErrors.value.join(' · ')
+  if (assetErrors.value.length) return assetErrors.value.join(' · ')
+  if (rasterView.value) return gridResult.value ? '' : '正在读取活动地图的栅格…'
+  if (!gridResult.value && !cloudResult.value) return '正在读取活动地图的栅格与点云…'
+  if (!gridResult.value) return '正在读取活动地图的栅格…'
+  return cloudResult.value ? '' : '正在读取活动地图的点云…'
 })
 
 function clearDraftOnPick(event) {
@@ -279,6 +288,7 @@ function readHeightLimit(event, previous) {
 </template>
 
 <style scoped>
+.map-asset-notice .button { pointer-events: auto; }
 .patrol-legend { display: flex; flex-wrap: wrap; gap: 6px 12px; font-size: .75rem; }
 .patrol-legend span { display: inline-flex; align-items: center; gap: 5px; }
 .patrol-legend i { width: 14px; border-top: 2px solid currentColor; }
