@@ -10,6 +10,8 @@ const sources = [
   { id: 'detected:rear', name: '后摄识别流', aliases: ['local-yolo:rear', 'mjpeg:rear'] },
 ] as const
 
+const gosVideoHosts = new Set(['172.20.21.2', '10.21.31.104'])
+
 export type WorkbenchVideoSourceId = typeof sources[number]['id']
 export interface WorkbenchVideoSource extends VideoSource {
   id: WorkbenchVideoSourceId
@@ -51,6 +53,18 @@ function findSource(catalog: VideoSource[], ...ids: string[]) {
   }
 }
 
+function localGosVideoUrl(url: string): string {
+  if (typeof location === 'undefined' || !gosVideoHosts.has(location.hostname)) return url
+  try {
+    const media = new URL(url)
+    if (!gosVideoHosts.has(media.hostname) || !['8080', '8889'].includes(media.port)) return url
+    media.hostname = location.hostname
+    return media.href
+  } catch {
+    return url
+  }
+}
+
 export function workbenchVideoDefaults(
   video: Video | null,
   detections: DetectionStreams | null,
@@ -78,7 +92,7 @@ export function workbenchVideoDefaults(
     // The Jetson's front WebRTC/MJPEG endpoints share its preview lease. A
     // per-camera local YOLO URL needs neither that lease nor a source switch.
     const playbackId = id === 'detected:front' && input?.group === 'detections' ? id : input?.id ?? id
-    return { id, name, playbackId, url: input?.url ?? '', kind: input?.kind ?? 'frame', group: input?.group ?? 'video' }
+    return { id, name, playbackId, url: localGosVideoUrl(input?.url ?? ''), kind: input?.kind ?? 'frame', group: input?.group ?? 'video' }
   })
 }
 
