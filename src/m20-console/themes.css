@@ -1,6 +1,3 @@
-/* M20 visual system: 14px body / 12px helper / 17px drawer heading.
-   Same cockpit geometry and 44px targets in all themes. Semantic colors never
-   depend on the accent. No brightness filters are applied to camera content. */
 :where(.m20-console) .app-shell[data-theme] {
   --ui-bg:#101820; --ui-surface:#17232e; --ui-raised:#20323f; --ui-inset:#0c1924;
   --ui-text:#e2edf4; --ui-muted:#a4b9c8; --ui-line:#3a5263;
@@ -41,16 +38,12 @@
   --ui-radius:4px;
 }
 
-:where(.m20-console) .app-shell[data-theme] :is(.topbar,.tool-rail,.source-panel,.tool-drawer,.video-settings,.operator-settings,.theme-menu,.more-menu[open]) {
+:where(.m20-console) .app-shell[data-theme] :is(.topbar,.operator-settings) {
   background:var(--ui-surface); color:var(--ui-text); border-color:var(--ui-line);
 }
-:where(.m20-console) .app-shell[data-theme] .tool-drawer { backdrop-filter:none; box-shadow:var(--ui-shadow) }
-:where(.m20-console) .app-shell[data-theme] :is(.brand,.brand small,.drawer-heading h1,.source-panel h2,.subheading,.details dd,.operator-settings dd) { color:var(--ui-text) }
-:where(.m20-console) .app-shell[data-theme] :is(.drawer-heading,.video-setting-row,.drawer-body .panel,.site-confirm,.toggle,.reading,.operator-settings dl>div,.details>div,.subheading,.legacy-link,.map-list li) { border-color:var(--ui-line) }
-:where(.m20-console) .app-shell[data-theme] :is(.connection,.field,.hint,.muted,.empty,.video-frame .empty small,.player-help summary,.source-url,.operator-settings p,.operator-settings small,.operator-settings dt,.toggle span,.details dt,.site-confirm small,.subheading small,.events li,.theme-menu footer) { color:var(--ui-muted) }
-:where(.m20-console) .app-shell[data-theme] .video-cockpit { background:var(--ui-frame) }
-:where(.m20-console) .app-shell[data-theme] .video-frame { background:var(--ui-frame) }
-:where(.m20-console) .app-shell[data-theme] :is(.video-frame .empty h1,.camera-icon) { color:var(--ui-muted) }
+:where(.m20-console) .app-shell[data-theme] :is(.brand,.brand small,.subheading,.details dd,.operator-settings dd) { color:var(--ui-text) }
+:where(.m20-console) .app-shell[data-theme] :is(.site-confirm,.toggle,.reading,.operator-settings dl>div,.details>div,.subheading,.legacy-link,.map-list li) { border-color:var(--ui-line) }
+:where(.m20-console) .app-shell[data-theme] :is(.connection,.field,.hint,.muted,.empty,.operator-settings p,.operator-settings small,.operator-settings dt,.toggle span,.details dt,.site-confirm small,.subheading small,.events li) { color:var(--ui-muted) }
 :where(.m20-console) .app-shell[data-theme] a { color:var(--ui-accent) }
 :where(.m20-console) .app-shell[data-theme] :is(button,select,input:not([type=checkbox]),.operator-settings .advanced) {
   color:var(--ui-text); background:var(--ui-raised); border-color:var(--ui-line); border-radius:var(--ui-radius);
@@ -59,16 +52,10 @@
 :where(.m20-console) .app-shell[data-theme] button:hover:not(:disabled) { background:var(--ui-selected) }
 :where(.m20-console) .app-shell[data-theme] :is(button,a,summary,input,select):focus-visible { outline:2px solid var(--ui-accent); outline-offset:3px }
 :where(.m20-console) .app-shell[data-theme] :is(.primary,.operator-settings button.primary) { background:var(--ui-action); border-color:var(--ui-accent); color:var(--ui-action-text) }
-:where(.m20-console) .app-shell[data-theme] .tool-rail button { background:transparent; color:var(--ui-muted); border-color:transparent }
-:where(.m20-console) .app-shell[data-theme] .tool-rail button span { color:var(--ui-muted) }
-:where(.m20-console) .app-shell[data-theme] .tool-rail button[aria-pressed=true] { background:var(--ui-selected); border-color:var(--ui-accent); color:var(--ui-accent) }
-:where(.m20-console) .app-shell[data-theme] .tool-rail button[aria-pressed=true] span { color:var(--ui-accent) }
 :where(.m20-console) .app-shell[data-theme] :is(.tag,.notice,.feedback,.stop-feedback) { background:var(--ui-selected); color:var(--ui-text); border-color:var(--ui-line); border-radius:var(--ui-radius) }
 :where(.m20-console) .app-shell[data-theme] :is(.eyebrow,.event-dot) { color:var(--ui-accent) }
 :where(.m20-console) .app-shell[data-theme] input[type=checkbox],:where(.m20-console) .app-shell[data-theme] progress { accent-color:var(--ui-accent) }
 :where(.m20-console) .app-shell[data-theme] .connection-dot.online { background:var(--ui-accent) }
-:where(.m20-console) .app-shell[data-theme] .more-menu summary { color:var(--ui-muted) }
-:where(.m20-console) .app-shell[data-theme] .video-settings .button-row { background:var(--ui-surface) }
 :where(.m20-console) .app-shell[data-theme] :is(.notice.success) { background:var(--ui-info-bg); color:var(--ui-info); border-color:var(--ui-info) }
 :where(.m20-console) .app-shell[data-theme] :is(.notice.error,.feedback.error,.stop-feedback.has-error,.danger,.quick-stop-button,.inspection-status-bar [data-tone=danger]) {
   background:var(--ui-danger-bg); color:var(--ui-danger); border-color:var(--ui-danger-line);
@@ -77,7 +64,6 @@
 :where(.m20-console) .app-shell[data-theme] :is(.error-text,.inspection-status-bar [data-tone=danger] strong) { color:var(--ui-danger) }
 :where(.m20-console) .app-shell[data-theme] :is(.danger,.quick-stop-button):hover:not(:disabled) { background:var(--ui-danger-bg); outline:1px solid var(--ui-danger-line) }
 :where(.m20-console) .app-shell[data-theme] .warning { color:var(--ui-warning)!important }
-:where(.m20-console) .app-shell[data-theme] .cockpit-alert { background:var(--ui-warning-bg); color:var(--ui-warning); border-color:var(--ui-warning) }
 :where(.m20-console) .app-shell[data-theme] .inspection-status-bar { background:var(--ui-line); border-color:var(--ui-line); color:var(--ui-text) }
 :where(.m20-console) .app-shell[data-theme] .inspection-status-bar section { background:var(--ui-surface) }
 :where(.m20-console) .app-shell[data-theme] .inspection-status-bar [data-tone=danger] { background:var(--ui-danger-bg) }
@@ -86,32 +72,8 @@
 :where(.m20-console) .app-shell[data-theme] .inspection-status-bar :is(.status-label,small) { color:var(--ui-muted) }
 :where(.m20-console) .app-shell[data-theme] .inspection-status-bar button { background:var(--ui-danger-bg); color:var(--ui-danger); border-color:var(--ui-danger-line) }
 :where(.m20-console) .app-shell[data-theme="graphite"] :is(.mono,.details dd,.operator-settings dd,time,progress) { font-family:Consolas,"SFMono-Regular",monospace; font-variant-numeric:tabular-nums }
-:where(.m20-console) .app-shell[data-theme="graphite"] :is(.drawer-heading,.source-panel .panel-title) { border-bottom:2px solid var(--ui-line) }
-:where(.m20-console) .app-shell[data-theme="graphite"] :is(.source-panel h2,.drawer-heading h1,.status-label) { font-weight:750; letter-spacing:.08em }
-:where(.m20-console) .app-shell[data-theme="daylight"] :is(.field,.tool-rail button,.source-panel h2) { font-weight:600 }
-:where(.m20-console) .app-shell[data-theme="amber"] :is(.brand,.drawer-heading h1,.status-label) { letter-spacing:.04em }
-
-/* A compact, keyboard-operable standalone style switcher. */
-:where(.m20-console) .theme-picker { position:relative; flex-shrink:0; margin-right:12px }
-:where(.m20-console) .theme-picker summary { display:flex; align-items:center; gap:5px; padding:0 10px; min-height:44px; list-style:none; cursor:pointer; font-size:12px; border:1px solid var(--ui-line); border-radius:var(--ui-radius); color:var(--ui-text) }
-:where(.m20-console) .theme-picker summary::-webkit-details-marker { display:none }
-:where(.m20-console) .theme-picker summary::after { content:'⌄'; margin-left:5px; color:var(--ui-muted) }
-:where(.m20-console) .theme-indicator { width:10px; height:10px; border-radius:50%; background:var(--ui-accent); margin-right:3px }
-:where(.m20-console) .theme-menu { position:absolute; top:50px; right:0; width:340px; max-width:calc(100vw - 24px); padding:14px; border:1px solid var(--ui-line); border-radius:var(--ui-radius); box-shadow:var(--ui-shadow); z-index:40; max-height:calc(100dvh - 75px); overflow:auto }
-:where(.m20-console) .theme-menu header { display:flex; align-items:center; justify-content:space-between; padding:0 2px 12px; font-size:13px }
-:where(.m20-console) .theme-menu header>span { font-size:11px; color:var(--ui-muted) }
-:where(.m20-console) .theme-menu button { display:flex; width:100%; gap:12px; text-align:left; align-items:center; min-height:68px; padding:10px; margin-bottom:8px }
-:where(.m20-console) .theme-menu button[aria-pressed=true] { background:var(--ui-selected); border-color:var(--ui-accent) }
-:where(.m20-console) .theme-menu button strong { display:block; font-size:14px; margin-bottom:4px }
-:where(.m20-console) .theme-menu button small { display:block; font-size:10px; color:var(--ui-muted); line-height:1.6 }
-:where(.m20-console) .theme-chosen { margin-left:auto; color:var(--ui-accent) }
-:where(.m20-console) .theme-menu footer { padding:4px 0 0; font-size:10px; letter-spacing:0; line-height:1.7 }
-:where(.m20-console) .theme-menu p { color:var(--ui-warning); font-size:12px }
-:where(.m20-console) .theme-swatch { width:35px; height:36px; border:1px solid #70828f; display:flex; gap:2px; padding:4px; flex-shrink:0; background:#10202c; border-radius:3px; align-items:end }
-:where(.m20-console) .theme-swatch i { height:80%; width:7px; background:#77d9e0 }:where(.m20-console) .theme-swatch i:nth-child(2) { height:45%; opacity:.6 }:where(.m20-console) .theme-swatch i:nth-child(3) { height:65%; opacity:.8 }
-:where(.m20-console) .swatch-daylight { background:#edf4f8 }:where(.m20-console) .swatch-daylight i { background:#006580 }
-:where(.m20-console) .swatch-graphite { background:#1b1d21; border-radius:0 }:where(.m20-console) .swatch-graphite i { background:#a9c9ff }
-:where(.m20-console) .swatch-amber { background:#191710 }:where(.m20-console) .swatch-amber i { background:#dec080 }
-@media(max-width:900px) { :where(.m20-console) .theme-picker { margin-right:6px }:where(.m20-console) .theme-prefix { display:none }:where(.m20-console) .theme-menu { width:320px } }
-@media(max-width:600px) { :where(.m20-console) .theme-picker { margin-right:0 }:where(.m20-console) .theme-picker summary { padding:0 7px; font-size:11px }:where(.m20-console) .theme-indicator { display:none }:where(.m20-console) .connection { max-width:115px }:where(.m20-console) .connection>span:not(.connection-dot):not(.tag) { overflow:hidden; text-overflow:ellipsis; white-space:nowrap }:where(.m20-console) .topbar { gap:6px }:where(.m20-console) .theme-menu { position:fixed; right:12px; top:58px } }
+:where(.m20-console) .app-shell[data-theme="graphite"] :is(.status-label) { font-weight:750; letter-spacing:.08em }
+:where(.m20-console) .app-shell[data-theme="daylight"] :is(.field) { font-weight:600 }
+:where(.m20-console) .app-shell[data-theme="amber"] :is(.brand,.status-label) { letter-spacing:.04em }
+@media(max-width:600px) {:where(.m20-console) .connection { max-width:115px }:where(.m20-console) .connection>span:not(.connection-dot):not(.tag) { overflow:hidden; text-overflow:ellipsis; white-space:nowrap }:where(.m20-console) .topbar { gap:6px } }
 @media(prefers-reduced-motion:reduce) { :where(.m20-console) .app-shell[data-theme] button { transition:none } }

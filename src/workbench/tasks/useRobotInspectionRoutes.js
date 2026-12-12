@@ -1,8 +1,8 @@
-import { computed, onBeforeUnmount, watch } from 'vue'
-import { createConsoleStore } from '../../m20-console/store'
+import { computed, inject } from 'vue'
+import { consoleKey } from '../../m20-console/store'
 import { createRouteEditor } from '../../m20-console/routeEditor'
 import { pointDefaults } from '../../m20-console/routeModel'
-import { createPoller } from '../../m20-console/polling'
+import { matchesRouteBinding, routeBindingIndex } from '../../m20-console/routeMaps'
 
 const speedByName = { low: 1, medium: 0, high: 2 }
 const statusByCode = { RUNNING: 'running', PAUSED: 'paused', SUCCEEDED: 'completed', CANCELED: 'terminated', FAILED: 'terminated' }
@@ -36,53 +36,99 @@ function routePoint(point, sequence, original, mapNumber) {
   }
 }
 
-export function useRobotInspectionRoutes(enabled, catalog, localTasks) {
-  const store = createConsoleStore({ mapControlsOnly: true })
-  const editor = createRouteEditor(store, catalog)
-  const poller = createPoller(store.refresh, 3000)
-  watch(enabled, value => value ? poller.start() : poller.stop(), { immediate: true })
-  onBeforeUnmount(() => { poller.stop(); store.stop() })
+function readProblem(resource, label, now) {
+  if (resource.error) return label + '读取失败 · ' + resource.error
+  if (!resource.updatedAt && resource.loading) return '正在读取' + label
+  if (resource.stale || !resource.updatedAt || now - resource.updatedAt >= 15000) return label + '已过期，请刷新核对'
+  return ''
+}
 
+export function useRobotInspectionRoutes(enabled, catalog, localTasks, now) {
+  const store = inject(consoleKey)
+
+  const validRoutes = computed(() => {
+    const data = store.routes.data
+    return Array.isArray(data) && data.every(route => route?.id && Array.isArray(route.points) && route.points.every(Boolean))
+      && new Set(data.map(route => route.id)).size === data.length
+  })
+
+  // A failed status read is not the same as a successful 204 (no active task).
+  // Keep the three sources independent so names remain searchable during outages.
+  function readProblems(time) {
+    const active = store.task.data
+    const routes = readProblem(store.routes, '巡检路线', time)
+      || (!validRoutes.value ? '巡检路线数据异常，请刷新核对' : '')
+    const bindings = readProblem(store.routeMaps, '地图绑定', time)
+      || (!Array.isArray(store.routeMaps.data) ? '地图绑定数据异常，请刷新核对' : '')
+    const task = readProblem(store.task, '任务状态', time)
+      || (active !== null && !active?.route?.id ? '任务状态不完整，请刷新核对' : '')
+    return { routes, bindings, task }
+  }
+  const problems = computed(() => readProblems(now.value))
+  // Do not rebuild every route and waypoint on each clock tick.
+  const bindingIssue = computed(() => problems.value.bindings)
+  const taskIssue = computed(() => problems.value.task)
+  const error = computed(() => problems.value.routes || problems.value.bindings)
   const tasks = computed(() => {
-    const bindings = new Map(store.routeMaps.data?.map(item => [item.routeId, item.mapKey]))
+    if (!validRoutes.value) return []
+    const bindings = routeBindingIndex(store.routeMaps.data)
     const localByRoute = new Map(localTasks.value.filter(task => task.gosRouteId).map(task => [task.gosRouteId, task]))
-    const active = store.task.stale ? null : store.task.data
-    return (store.routes.data ?? []).map(route => {
-      const mapId = bindings.get(route.id) ?? ''
+    const active = store.task.data
+    return store.routes.data.map(route => {
+      const key = bindings.get(route.id)?.mapKey
+      const mapId = !bindingIssue.value && typeof key === 'string' && key.trim() && matchesRouteBinding(route, bindings, key) ? key : ''
       const running = active?.route?.id === route.id ? active : null
+      const knownStatus = running && Object.hasOwn(statusByCode, running.status) ? statusByCode[running.status] : ''
+      const statusIssue = taskIssue.value || (running && !knownStatus ? '任务状态无法识别，请刷新核对' : '')
       const local = localByRoute.get(route.id)
       return {
         description: '', rounds: 1, dwell: null, failure: '', actions: [], ...local,
         id: route.id, robotId: 'm20', gosRoute: route, name: route.name, mapId,
-        scene: mapId || '未设置巡检地图',
+        bindingPending: !bindingIssue.value && !mapId,
+        scene: bindingIssue.value ? '所属地图待核对' : mapId || '所属地图待同步',
         points: route.points.map((point, index) => ({
           id: 'gos-point-' + index, sourceIndex: index, name: local?.points[index]?.name || 'P' + (index + 1),
           x: point.x, y: point.y, config: pointConfig(point),
         })),
-        status: statusByCode[running?.status] || 'pending', completed: running?.completedPoints ?? 0,
+        statusIssue, status: statusIssue ? 'unknown' : knownStatus || 'pending',
+        completed: running?.completedPoints ?? 0,
         updated: local?.updated || Date.parse(route.updatedAt) || null,
       }
     })
   })
-  const error = computed(() => store.routes.error || store.routeMaps.error)
   let partiallySaved = null
   let editSession = 0
 
+  async function repair(task, mapId) {
+    if (!enabled.value || !task?.gosRoute || !catalog.value?.maps.includes(mapId)) throw new Error('请重新选择已保存路线和有效地图')
+    const editor = createRouteEditor(store, catalog)
+    editor.load(task.gosRoute)
+    editor.state.mapKey = mapId
+    const ok = await editor.bindMap()
+    if (!ok && editor.state.error) throw new Error(editor.state.error)
+    return ok
+  }
+
   async function save(form, task, copy) {
+    if (!enabled.value) throw new Error('请在实机巡检任务中保存')
+    const editor = createRouteEditor(store, catalog)
     const session = editSession
     const original = task?.gosRoute
     const reuse = partiallySaved && partiallySaved.taskId === task?.id && partiallySaved.copy === copy
     const alreadyWritten = reuse ? partiallySaved.route : null
     const payload = JSON.stringify(form)
-    if (store.routes.stale || store.routeMaps.stale) throw new Error(error.value || '正在读取服务器路线，请稍候')
-    if (original && !alreadyWritten && original.version !== form.baseRouteVersion) throw new Error('路线已更新，请返回任务列表后重新打开编辑。')
     if (alreadyWritten && partiallySaved.payload === payload) {
+      // bindMap re-reads both resources before deciding whether to write.
+      // The previous failed PUT can leave routeMaps.stale until that read.
       editor.load(alreadyWritten)
       editor.state.mapKey = form.mapId
       if (!await editor.bindMap()) throw new Error(editor.state.error || '同步所属地图失败')
       if (session === editSession) partiallySaved = null
       return alreadyWritten
     }
+    const { routes, bindings } = readProblems(Date.now())
+    if (routes || bindings) throw new Error(routes || bindings)
+    if (original && !alreadyWritten && original.version !== form.baseRouteVersion) throw new Error('路线已更新，请返回任务列表后重新打开编辑。')
     const source = alreadyWritten || original
     if (source) editor.load(source)
     else editor.create()
@@ -121,6 +167,8 @@ export function useRobotInspectionRoutes(enabled, catalog, localTasks) {
   }
 
   async function remove(task) {
+    if (!enabled.value) throw new Error('请在实机巡检任务中删除')
+    const editor = createRouteEditor(store, catalog)
     editor.load(task.gosRoute)
     if (!await editor.deleteRoute()) throw new Error(store.configuration.error || '无法删除路线')
   }
@@ -130,5 +178,5 @@ export function useRobotInspectionRoutes(enabled, catalog, localTasks) {
     partiallySaved = null
   }
 
-  return { store, tasks, error, save, remove, reset }
+  return { store, tasks, problems, readProblems, error, save, remove, repair, reset }
 }

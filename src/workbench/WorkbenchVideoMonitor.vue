@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { Settings2, Video as VideoIcon } from 'lucide-vue-next'
 import { request } from '../m20-console/api'
 import { createPoller, createResource, type Resource } from '../m20-console/polling'
@@ -12,6 +12,8 @@ import { canonicalVideoSourceId, resolveWorkbenchVideoSources, workbenchPlayback
   workbenchVideoDefaultUrl,
   type WorkbenchVideoSource } from './workbenchVideoSources'
 
+const props = defineProps<{ detectionPreview?: boolean }>()
+const emit = defineEmits<{ back: [] }>()
 const restored = readProfiles()
 const wall = readVideoWall()
 const profiles = ref(restored.profiles)
@@ -19,6 +21,14 @@ const route = ref(restored.route)
 const count = ref(wall.count)
 const selected = ref(wall.selected)
 const windows = reactive(wall.windows.map(slot => ({ ...slot, sourceId: canonicalVideoSourceId(slot.sourceId) })))
+// Opening settings must not acquire a preview lease or change the saved video wall.
+const previewSource = ref('')
+const previewStarted = ref(false)
+// History navigation can reuse this component for both the wall and preview.
+watch(() => props.detectionPreview, () => {
+  previewSource.value = ''
+  previewStarted.value = false
+}, { flush: 'sync' })
 const profileError = ref(restored.error)
 const preferenceError = ref(wall.error)
 const layouts = [[1, '单屏'], [2, '双屏'], [4, '四屏']] as const
@@ -51,12 +61,19 @@ onBeforeUnmount(() => {
 
 const defaults = computed(() => workbenchVideoDefaults(video.data, detections.data))
 const sources = computed(() => resolveWorkbenchVideoSources(defaults.value, profiles.value, route.value))
-const visiblePanes = computed(() => windows.slice(0, count.value).map(slot => ({
+const previewOptions = computed(() => sources.value.filter(source => source.id.startsWith('detected:') && source.url && !stale(source)))
+const visiblePanes = computed(() => (props.detectionPreview
+  ? [{ sourceId: previewSource.value }] : windows.slice(0, count.value)).map(slot => ({
   ...slot,
   source: sources.value.find(source => source.id === slot.sourceId),
 })))
 
 const sourceNotice = computed(() => {
+  if (props.detectionPreview) {
+    if (detections.loading && !previewOptions.value.length) return '正在读取检测源…'
+    if (!previewOptions.value.length) return '暂无可用检测源，请核对检测服务或配置视频地址。'
+    return previewStarted.value ? '' : '选择检测源后开始预览。'
+  }
   if (route.value !== 'local') return ''
   if (video.error && detections.error) return '视频源目录暂不可用，仍可手动配置播放地址。'
   if (video.error) return '设备视频源暂不可用。'
@@ -86,6 +103,11 @@ function setCount(value: WindowCount) {
 }
 
 function selectSource(index: number, event: Event) {
+  if (props.detectionPreview) {
+    previewSource.value = (event.target as HTMLSelectElement).value
+    previewStarted.value = Boolean(previewSource.value)
+    return
+  }
   const slot = windows[index]
   if (!slot) return
   slot.sourceId = canonicalVideoSourceId((event.target as HTMLSelectElement).value)
@@ -178,9 +200,10 @@ function saveSettings() {
 <template>
   <section class="monitor" data-testid="workbench-video" aria-labelledby="workbench-video-title">
     <header class="monitor-toolbar">
-      <h2 id="workbench-video-title">视频监控</h2>
+      <h2 id="workbench-video-title">{{ detectionPreview ? '检测预览' : '视频监控' }}</h2>
       <div class="monitor-actions">
-        <div class="monitor-layout" role="group" aria-label="画面布局">
+        <button v-if="detectionPreview" type="button" class="button" @click="emit('back')">返回检测设置</button>
+        <div v-else class="monitor-layout" role="group" aria-label="画面布局">
           <button v-for="[value, label] in layouts" :key="value" type="button" class="toolbar-button"
             :data-testid="`video-layout-${value}`" :aria-pressed="count === value" @click="setCount(value)">{{ label }}</button>
         </div>
@@ -193,7 +216,7 @@ function saveSettings() {
     <p v-if="profileError" class="monitor-message monitor-error" role="alert">{{ profileError }}</p>
     <p v-if="preferenceError || sourceNotice" class="monitor-message" role="status">{{ preferenceError || sourceNotice }}</p>
 
-    <div class="monitor-grid" :data-count="count">
+    <div class="monitor-grid" :data-count="detectionPreview ? 1 : count">
       <article v-for="(pane, index) in visiblePanes" :key="index" class="panel monitor-pane"
         :data-testid="`video-window-${index + 1}`" :aria-label="`视频窗口 ${index + 1}`">
         <label class="monitor-pane-heading">
@@ -201,11 +224,11 @@ function saveSettings() {
           <select :value="pane.sourceId" :data-testid="`video-select-${index + 1}`" :aria-label="`窗口 ${index + 1} 视频源`"
             @change="selectSource(index, $event)">
             <option value="">选择视频源</option>
-            <option v-for="source in sources" :key="source.id" :value="source.id">{{ source.name }}</option>
+            <option v-for="source in detectionPreview ? previewOptions : sources" :key="source.id" :value="source.id">{{ source.name }}</option>
           </select>
         </label>
         <div class="monitor-player">
-          <VideoPlayer v-if="pane.sourceId" :source="workbenchPlaybackSource(pane.source)" :window-id="index + 1"
+          <VideoPlayer v-if="pane.sourceId && (!detectionPreview || previewOptions.some(s => s.id === pane.sourceId))" :source="workbenchPlaybackSource(pane.source)" :window-id="index + 1"
             :enabled="true" :stale="stale(pane.source)" />
           <div v-else class="monitor-empty">
             <VideoIcon :size="25" :stroke-width="1.5" aria-hidden="true" />

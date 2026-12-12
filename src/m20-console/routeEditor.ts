@@ -1,6 +1,7 @@
 import { computed,reactive,type InjectionKey,type Ref } from 'vue'
 import { request,requestId } from './api'
 import type { createConsoleStore } from './store'
+import { matchesRouteBinding } from './routeMaps'
 import type { Route,Point } from './types'
 import { copyRoute,pointDefaults,routeIssues,estimateStairZ,taskDefaults } from './routeModel'
 import type { WorkbenchMapCatalog } from '../workbench/useWorkbenchMapCatalog'
@@ -28,30 +29,56 @@ export function createRouteEditor(store:ReturnType<typeof createConsoleStore>,ca
     const issues=routeIssues(state.draft);if(issues.length){state.error=issues.join('；');return null}
     const body=copyRoute(state.draft);body.points=body.points.map((point,sequence)=>({...point,sequence}))
     const isNew=state.isNew
+    if (!isNew && (store.routes.stale || store.routes.data?.find(route=>route.id===body.id)?.version !== body.version)) {
+      state.error='路线版本已变化，请重新读取后再保存'
+      return null
+    }
     state.error=''
+    const current=store.beginOperation()
     const result=await store.writeConfiguration(async()=>{
       const value=await request<Route>(isNew?'/api/routes':'/api/routes/'+encodeURIComponent(body.id),{method:isNew?'POST':'PUT',body:JSON.stringify(body)})
       if(!value||value.id!==body.id||!Array.isArray(value.points)||!Number.isInteger(value.version))throw new Error('路线保存响应不完整，请核对服务器版本')
       return value
-    })
+    }, false, 'routes', {routeId:body.id,revision:body.version,mapKey:key})
     if(!result.ok)return null
     load(result.value);state.mapKey=key
     store.routes.invalidate()
     store.routes.accept([...(store.routes.data||[]).filter(route=>route.id!==result.value.id),result.value])
-    const bound=await bindMap()
+    if (!current()) {
+      state.error='路线已保存，操作已中止。请核对所属地图后单独补绑'
+      return null
+    }
+    const bound=await bindMap(current)
     if(!bound&&state.error)state.error=`路线已在 GOS 保存，${state.error}，可重试「保存所属地图」`
     return bound ? result.value : null
   }
-  async function bindMap() {
+  async function bindMap(operation?: () => boolean) {
     const draft=state.draft
     const mapKey=state.mapKey
     if(!draft||state.isNew||state.binding)return false
     const reason=store.configurationBlock()
     if(reason||!hasMap.value){state.error=reason||'106 地图暂不可用';return false}
+    const current=operation ?? store.beginOperation()
     state.binding=true;state.error='';state.message=''
     try {
-      await store.bindRouteMap(draft,mapKey)
-      state.message='已保存路线所属地图'
+      // A previous PUT may have committed even if its response was lost. Read both
+      // sides before repairing, and never recreate or overwrite the saved route.
+      if (!operation) {
+        await store.refreshFresh()
+        if (!current() || state.draft !== draft || state.mapKey !== mapKey) return false
+        if (store.routes.stale || store.routeMaps.stale || !Array.isArray(store.routeMaps.data)
+          || !hasMap.value || store.routes.data?.find(route=>route.id===draft.id)?.version !== draft.version) {
+          throw new Error('服务器路线或地图已变化，请重新读取版本后核对')
+        }
+        if (matchesRouteBinding(draft,store.routeMaps.data,mapKey)) {
+          state.message='已读回一致的所属地图，无需重复保存'
+          return true
+        }
+        if (!window.confirm(`确认将已保存的路线「${draft.name}」V${draft.version} 绑定至地图「${mapKey}」？`)) return false
+      }
+      if (!current() || state.draft !== draft || state.mapKey !== mapKey || !hasMap.value) return false
+      await store.bindRouteMap(draft,mapKey,current)
+      state.message='已核对路线所属地图'
       return true
     } catch(error) {
       state.error=error instanceof Error?error.message:String(error)
@@ -60,7 +87,7 @@ export function createRouteEditor(store:ReturnType<typeof createConsoleStore>,ca
   }
   async function deleteRoute(){
     const draft=state.draft;if(!draft||state.isNew)return
-    const result=await store.writeConfiguration(()=>request('/api/routes/'+encodeURIComponent(draft.id),{method:'DELETE'}))
+    const result=await store.writeConfiguration(()=>request('/api/routes/'+encodeURIComponent(draft.id),{method:'DELETE'}),false,'routes',{routeId:draft.id,revision:draft.version})
     if(result.ok){store.routes.invalidate();store.routes.accept((store.routes.data||[]).filter(route=>route.id!==draft.id));state.draft=null;state.dirty=false;state.adding=false;state.message='路线已删除'}
     return result.ok
   }

@@ -1,4 +1,5 @@
 <script setup>
+import PendingLaunchReview from '../m20-console/PendingLaunchReview.vue'
 import { computed, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
 
 const props = defineProps({
@@ -28,9 +29,8 @@ const props = defineProps({
 
 const emit = defineEmits([
   'map-change', 'route-change', 'configure-routes', 'pick-pose', 'confirm-pose', 'start-route', 'stop-route',
-  'start-map', 'save-map', 'move', 'release', 'live-destination', 'retry-patrol', 'patrol-control',
+  'start-map', 'save-map', 'move', 'release', 'live-destination', 'live-tab', 'review-operation', 'patrol-control',
   'apply-saved-map', 'release-map-operation', 'refresh-map-status',
-  'review-pending-launch', 'dismiss-pending-launch',
   'patrol-action', 'refresh-patrol',
 ])
 
@@ -97,18 +97,31 @@ function handlePreflightAction() {
     case 'exit-relocation': emit('pick-pose'); break
     case 'routes': emit('configure-routes'); break
     case 'mapping': goTo('mapping', true); break
-    case 'details': emit('patrol-control'); break
+    case 'details': emit('review-operation'); break
   }
 }
 
+function emergencyHint(action) {
+  if (props.archivePreview) return action === 'navigation'
+    ? '请先解除模拟急停，再确认预览位姿或播放路线。归档预览无需连接。'
+    : '请先解除模拟急停，并切换到演示地图。'
+  const steps = []
+  if (!props.connected) steps.push('连接模拟设备')
+  if (action !== 'mapping') {
+    if (!props.localized) steps.push('完成定位')
+    else if (props.picking) steps.push('完成或退出点选')
+  }
+  return '请先解除模拟急停。' + (steps.length ? '解除后仍需' + steps.join('并') + '。' : '')
+}
+
 const navigationHint = computed(() => {
+  if (props.emergency) return emergencyHint('navigation')
   if (props.archivePreview) {
     if (!props.poseMapReady && !props.picking) return '当前视图的地图可用后即可点选。'
     if (props.picking) return '在地图上按下选坐标，拖动设定朝向。'
     if (props.routes.length) return '选择巡检路线后，可在二维栅格或三维点云中预览。'
     return props.localized ? '' : '可在归档地图上点选并确认预览位姿。'
   }
-  if (props.emergency) return '急停已启用。解除后可启动巡检。'
   if (props.running) return '正在执行巡检路线。'
   if (!props.connected) return '连接设备后可确认位姿和启动导航。'
   if (props.mapping) return '保存建图后可启动导航。'
@@ -120,8 +133,8 @@ const navigationHint = computed(() => {
 })
 
 const jogHint = computed(() => {
+  if (props.emergency) return emergencyHint('manual')
   if (props.archivePreview) return '切换到演示地图后可遥控模拟设备。'
-  if (props.emergency) return '急停已启用。解除后可遥控。'
   if (!props.connected) return '连接设备后可遥控。'
   if (workLocked.value) return '正在巡检或建图，遥控暂停。'
   if (props.picking) return '完成或退出地图点选后可遥控。'
@@ -130,17 +143,20 @@ const jogHint = computed(() => {
 })
 
 const mappingHint = computed(() => {
+  if (props.emergency) return emergencyHint('mapping')
   if (props.archivePreview) return '切换到演示地图后可开始模拟建图。'
   if (!props.connected) return '连接设备后可采集地图。'
   if (props.mapping) return '采集完成后填写地图名称并保存。'
-  if (props.emergency) return '急停已启用。解除后可开始建图。'
   if (props.running) return '停止巡检后可开始建图。'
   return '开始建图后，在地图区观察采集结果。'
 })
 
 function goTo(id, focus = false) {
   if (!tabs.some((entry) => entry.id === id)) return
-  if (id !== tab.value) endMotion()
+  if (id !== tab.value) {
+    endMotion()
+    if (props.liveMode) emit('live-tab', id)
+  }
   tab.value = id
   if (focus) tabList.value?.querySelector(`[data-tab="${id}"]`)?.focus()
 }
@@ -351,16 +367,9 @@ onBeforeUnmount(() => {
         <p v-if="patrol?.feedback" class="deck-hint" role="alert">{{ patrol.feedback }}</p>
         <div v-if="activeTask || patrol?.pending || patrol?.dockNeedsReadback && patrolPreflight?.action !== 'details'" class="deck-pair">
           <button type="button" class="deck-btn" @click="emit('patrol-control')">巡检控制</button>
-          <button v-if="patrol?.pending?.mapKey && !patrol.checking" type="button" class="deck-btn" :disabled="!!patrol.retryBlock"
-            :title="patrol.retryBlock" @click="emit('retry-patrol')">核对 / 重试原请求</button>
+          <button v-if="activeTask && patrol.needsReview" type="button" class="deck-btn" @click="emit('review-operation')">核对操作状态</button>
         </div>
-        <template v-if="patrol?.pending">
-          <button type="button" class="deck-btn" :disabled="!patrol.canCheckPending" @click="emit('review-pending-launch')">
-            {{ patrol.checkingLaunch ? '正在核对任务状态…' : '核对任务状态' }}
-          </button>
-          <button v-if="patrol.canDismissPending" type="button" class="deck-btn" @click="emit('dismiss-pending-launch')">放弃上次启动请求</button>
-        </template>
-        <p v-if="patrol?.launchReviewMessage" class="deck-hint" role="status">{{ patrol.launchReviewMessage }}</p>
+        <PendingLaunchReview />
         <slot name="topic-recording" />
       </div>
 
@@ -383,13 +392,13 @@ onBeforeUnmount(() => {
         <p v-if="mappingControls?.error" class="deck-hint" role="alert">{{ mappingControls.error }}</p>
         <button v-if="liveMappingBlock && !mappingControls?.pending" type="button" class="deck-btn" :disabled="mappingControls?.refreshing"
           @click="emit('refresh-map-status')">{{ mappingControls?.refreshing ? '正在刷新地图状态…' : '刷新地图状态' }}</button>
-        <button v-if="mappingControls?.uncertain" type="button" class="deck-btn" :disabled="!mappingControls.canRelease" @click="emit('release-map-operation')">{{ mappingControls.releaseLabel }}</button>
+        <button v-if="mappingControls?.canRelease" type="button" class="deck-btn" :disabled="!mappingControls.canRelease" @click="emit('release-map-operation')">{{ mappingControls.releaseLabel }}</button>
         <button type="button" class="deck-btn" @click="emit('live-destination', 'maps')">实机地图管理</button>
       </form>
 
       <div v-show="tab === 'manual'" :id="`${deckId}-manual`" class="deck-body" role="tabpanel"
         :aria-labelledby="`${deckId}-manual-tab`">
-        <button type="button" class="deck-btn deck-primary" @click="emit('live-destination', 'm20')">打开 M20 实机工作台</button>
+        <slot name="live-manual" />
       </div>
     </template>
     <template v-else>

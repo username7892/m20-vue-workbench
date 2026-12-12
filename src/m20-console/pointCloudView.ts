@@ -7,7 +7,8 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 const palette = ['#477be0', '#56d5e5', '#a4efc6', '#ffe191'].map(value => new Color(value))
 const heightText = (value: number) => value.toLocaleString('zh-CN', { maximumFractionDigits: 1 })
 
-export function createPointCloudView(slot: HTMLElement, xyz: Float32Array, pointSize: number) {
+export function createPointCloudView(slot: HTMLElement, xyz: Float32Array, pointSize: number,
+  { onFirstFrame, onError }: { onFirstFrame: () => void; onError: () => void }) {
   const bounds = new BufferGeometry()
   const heights = new Float32Array(xyz.length / 3)
   // PCD is Z-up. Three uses Y-up and the incoming meters are retained.
@@ -37,12 +38,6 @@ export function createPointCloudView(slot: HTMLElement, xyz: Float32Array, point
   bounds.setAttribute('color', new BufferAttribute(colors, 3))
   bounds.translate(-center.x, -center.y, -center.z)
   const box = bounds.boundingBox!
-  const renderer = new WebGLRenderer({ alpha: true, antialias: true, powerPreference: 'low-power' })
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2))
-  renderer.domElement.setAttribute('aria-label', '可旋转的三维点云')
-  renderer.domElement.tabIndex = 0
-  slot.appendChild(renderer.domElement)
-
   const sprite = document.createElement('canvas')
   sprite.width = sprite.height = 32
   const ink = sprite.getContext('2d')!
@@ -65,6 +60,7 @@ export function createPointCloudView(slot: HTMLElement, xyz: Float32Array, point
   scene.add(grid)
 
   const camera = new OrthographicCamera(-1, 1, 1, -1, .001, radius * 16)
+  const renderer = new WebGLRenderer({ alpha: true, antialias: true, powerPreference: 'low-power' })
   const controls = new OrbitControls(camera, renderer.domElement)
   controls.minZoom = .35
   controls.maxZoom = 24
@@ -74,12 +70,28 @@ export function createPointCloudView(slot: HTMLElement, xyz: Float32Array, point
   let horizontalExtent = radius
   let verticalExtent = radius
   let frame = 0
+  let drawn = false
+  let disposed = false
 
   function draw() {
-    if (frame) return
+    if (disposed || frame) return
     frame = requestAnimationFrame(() => {
       frame = 0
-      renderer.render(scene, camera)
+      if (disposed || !slot.clientWidth || !slot.clientHeight) return
+      try {
+        renderer.render(scene, camera)
+        if (renderer.getContext().isContextLost() || (!drawn && !renderer.info.render.points)) {
+          throw new Error('点云未绘制')
+        }
+      } catch {
+        onError()
+        return
+      }
+      // A loaded model can still fail to render on the first animation frame.
+      if (!drawn) {
+        drawn = true
+        onFirstFrame()
+      }
     })
   }
 
@@ -116,34 +128,51 @@ export function createPointCloudView(slot: HTMLElement, xyz: Float32Array, point
     fitFrustum()
   }
 
-  controls.addEventListener('change', draw)
-  renderer.domElement.addEventListener('webglcontextrestored', draw)
-  const resize = new ResizeObserver(() => {
+  function resizeView() {
+    if (disposed) return
     width = Math.max(slot.clientWidth, 1)
     height = Math.max(slot.clientHeight, 1)
     renderer.setSize(width, height, false)
     fitFrustum()
-  })
-  resize.observe(slot)
-  frameView(false)
+  }
+  const resize = new ResizeObserver(resizeView)
+  function dispose() {
+    if (disposed) return
+    disposed = true
+    cancelAnimationFrame(frame)
+    resize.disconnect()
+    renderer.domElement.removeEventListener('webglcontextlost', onError)
+    controls.removeEventListener('change', draw)
+    controls.dispose()
+    grid.geometry.dispose()
+    grid.material.dispose()
+    bounds.dispose()
+    material.dispose()
+    texture.dispose()
+    renderer.dispose()
+    renderer.forceContextLoss()
+    renderer.domElement.remove()
+  }
+  try {
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2))
+    renderer.domElement.setAttribute('aria-label', '可旋转的三维点云')
+    renderer.domElement.tabIndex = 0
+    slot.appendChild(renderer.domElement)
+    controls.addEventListener('change', draw)
+    renderer.domElement.addEventListener('webglcontextlost', onError)
+    resize.observe(slot)
+    resizeView()
+    frameView(false)
+  } catch (error) {
+    dispose()
+    throw error
+  }
 
   return {
     heightRange: `${heightText(low)}–${heightText(high)} m`,
     gridStep: `${heightText(step)} m / 格`,
     frameView,
     setPointSize(size: number) { material.size = size; draw() },
-    dispose() {
-      cancelAnimationFrame(frame)
-      resize.disconnect()
-      controls.dispose()
-      grid.geometry.dispose()
-      grid.material.dispose()
-      bounds.dispose()
-      material.dispose()
-      texture.dispose()
-      renderer.dispose()
-      renderer.forceContextLoss()
-      renderer.domElement.remove()
-    },
+    dispose,
   }
 }

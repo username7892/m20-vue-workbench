@@ -3,6 +3,7 @@ import { computed, nextTick, reactive, ref, shallowRef, watch } from 'vue'
 import { ArrowLeft, Crosshair, Plus, Save, Shield, Trash2 } from 'lucide-vue-next'
 import { mapContainsPoint } from '../map/generateScene.js'
 import { readMapGrid, readMapPointCloud } from '../../m20-console/readMapAssets'
+import { verified } from '../../m20-console/capabilities'
 import { requestId } from '../../m20-console/api'
 import RouteMapPicker from './RouteMapPicker.vue'
 
@@ -31,7 +32,7 @@ const pointOptions = [
 ]
 const routeName = ref(task ? task.name + (props.copy ? '（副本）' : '') : '')
 const originalEnd = task?.gosRoute?.points?.at(-1)
-const returnToCharge = ref(!task?.gosRoute || originalEnd?.pointTask?.action === 'CHARGE' || originalEnd?.pointInfo === 3)
+const returnToCharge = ref(!task?.gosRoute && verified.charge || originalEnd?.pointTask?.action === 'CHARGE' || originalEnd?.pointInfo === 3)
 const mapId = ref(task ? task.mapId ?? '' : props.activeMapId ?? '')
 const mapOption = computed(() => props.maps.find(map => map.id === mapId.value))
 const robotRaster = shallowRef(null)
@@ -47,6 +48,14 @@ const points = ref((task?.points ?? []).map(point => ({
   y: Number.isFinite(point?.y) ? point.y : null,
   config: pointConfigFrom(point?.config),
 })))
+const draftSnapshot = () => JSON.stringify([routeName.value, mapId.value, returnToCharge.value, points.value])
+let savedSnapshot = draftSnapshot()
+function markSaved() { savedSnapshot = draftSnapshot() }
+function canLeave() {
+  if (savedSnapshot === draftSnapshot()) return true
+  return window.confirm('确认离开路线编辑并放弃未保存的修改？')
+}
+defineExpose({ markSaved, canLeave })
 const legacyPoints = mapId.value ? [] : points.value.map(point => task?.gosRoute ? point : { ...point, x: null, y: null })
 const mapDrafts = new Map()
 const pointId = ref(null)
@@ -80,7 +89,11 @@ watch(() => positionedPoints.value.length, count => {
   if (!count && adjusting.value) stopAdjustment()
 })
 watch(() => props.activeMapId, id => {
-  if (!task && !mapId.value && id) selectMap(id)
+  if (!task && !mapId.value && id) {
+    const clean = savedSnapshot === draftSnapshot()
+    selectMap(id)
+    if (clean) markSaved()
+  }
 })
 watch(() => props.real ? mapOption.value?.id : '', (id, _, onCleanup) => {
   robotRaster.value = null
@@ -365,8 +378,8 @@ function saveRoute() {
             <div class="route-points-header-actions">
               <span>{{ positionedPoints.length }} / {{ points.length }} 个已设坐标</span>
               <label v-if="real" class="route-charge-toggle">
-                <input v-model="returnToCharge" type="checkbox" :disabled="saving" @change="saveError = ''">
-                末点自动回充
+                <input v-model="returnToCharge" type="checkbox" :disabled="saving || (!verified.charge && !returnToCharge)" @change="saveError = ''">
+                末点自动回充{{ !verified.charge ? '（后端未验证）' : '' }}
               </label>
               <button type="button" class="button route-bulk-remove" :disabled="!selectedPointIds.size"
                 aria-label="删除所选" aria-describedby="route-selected-count" @click="removePoints(selectedPointIds)">

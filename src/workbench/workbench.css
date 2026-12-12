@@ -174,6 +174,8 @@ h1, h2, p { margin: 0; }
 .device-switch time { font: .68rem var(--mono); }
 .button.stop-toggle { border-color: var(--danger-line); color: #fff5f2; background: var(--stop-fill); }
 .button.stop-toggle:hover:not(:disabled), .button.stop-toggle[aria-pressed=true] { background: var(--stop-hover); border-color: var(--danger); }
+.simulation-state { white-space: nowrap; font-size: .76rem; color: var(--muted); }
+.simulation-state.stopped { font-weight: 650; color: var(--danger); }
 
 .feature-rail {
   --rail-tile-gap: clamp(4px, .34vw, 9px);
@@ -248,7 +250,25 @@ h1, h2, p { margin: 0; }
 .rail-entry:hover { background: var(--surface-hover); color: var(--text); }
 .rail-entry:focus-visible { outline-offset: -2px; }
 .rail-entry[aria-current=page] { border-color: var(--accent-line); color: var(--accent); background: var(--accent-fill); }
-.rail-entry .alert-count { position: absolute; top: 2px; right: 2px; min-width: 15px; padding: 0 3px; border-radius: 9px; background: var(--stop-fill); text-align: center; font: .63rem/15px var(--mono); color: #fff; }
+.app-frame:not(.rail-collapsed) .rail-entry:has(.simulation-badge) { aspect-ratio: auto; height: 72px; }
+.app-frame:not(.rail-collapsed) .rail-entry:has(.simulation-badge) .rail-entry-icon { top: 21%; }
+.rail-entry:has(.simulation-badge) .rail-entry-label { inset-block: 28px 20px; }
+.simulation-badge {
+  position: absolute;
+  inset: auto 2px 2px;
+  background: var(--stop-fill);
+  border-radius: 4px;
+  color: white;
+  font-size: .66rem;
+  line-height: 17px;
+}
+.rail-collapsed .simulation-badge {
+  inset: 2px 2px auto auto;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--danger);
+}
 .rail-device {
   display: flex;
   align-items: center;
@@ -273,6 +293,20 @@ h1, h2, p { margin: 0; }
 .workbench--video { display: flex; flex-direction: column; min-height: 0; }
 .workbench--video > .workbench-bar { flex: none; }
 .workbench:has(.business-navigation) { --m20-console-height: max(660px, calc(100dvh - var(--app-header) - 42px)); }
+.app-frame--review .workbench { --m20-console-height: calc(100dvh - var(--app-header)); }
+/* The local layer covers the scroll shadow only when the last item is in view. */
+.app-frame--review .rail-nav {
+  scroll-padding-block: 6px;
+  background:
+    linear-gradient(transparent, var(--rail) 60%) bottom / 100% 30px no-repeat local,
+    linear-gradient(transparent, var(--accent-fill)) bottom / 100% 12px no-repeat scroll;
+}
+@media (max-height: 820px) {
+  .app-frame--review:not(.rail-collapsed) .rail-entry:not(:has(.simulation-badge)) {
+    aspect-ratio: auto;
+    height: 51px;
+  }
+}
 .workbench-bar {
   display: flex;
   align-items: center;
@@ -498,9 +532,18 @@ h1, h2, p { margin: 0; }
 }
 @media (max-width: 740px) {
   .app-frame { --rail-padding: 5px; --rail-closed-size: 47px; grid-template-columns: var(--rail-closed-size) minmax(0,1fr); }
+  .app-frame--inspection, .app-frame--settings, .app-frame--simulation, .app-frame--review { grid-template-columns: var(--rail-size) minmax(0,1fr); }
   .feature-rail { width: var(--rail-size); transition: width var(--rail-motion); }
   .feature-rail:not(.rail-collapsed *) { box-shadow: 6px 0 24px #0005; }
   .robot-picker, .system-mode { display: none; }
+  .app-frame--simulation { --app-header: 80px; }
+  .app-frame--simulation .app-header { display: grid; grid-template-columns: minmax(0,1fr) auto auto; gap: 5px 8px; }
+  .simulation-controls { display: contents; }
+  .simulation-controls .device-switch time { display: none; }
+  .simulation-controls .robot-picker { display: flex; grid-area: 2 / 1 / 3 / 3; }
+  .simulation-controls select { min-width: 0; max-width: 145px; min-height: 28px; }
+  .simulation-state { grid-area: 2 / 3; justify-self: end; }
+  .simulation-controls .stop-toggle { grid-area: 1 / 3; }
   .workbench-bar { flex-wrap: wrap; justify-content: flex-start; }
   .workbench-shortcuts { flex-wrap: wrap; }
   .metrics { grid-template-columns: repeat(2,minmax(0,1fr)); }
@@ -536,4 +579,14 @@ h1, h2, p { margin: 0; }
 
 @media (prefers-reduced-motion: reduce) {
   .app-frame, .feature-rail, .rail-group-label, .rail-entry, .rail-entry-icon, .rail-entry-label, .rail-device div { transition: none; }
+}
+
+/* Shared live controls also render outside the business-page theme. */
+.legacy-unavailable { color: var(--muted); font-size: .74rem; line-height: 1.5; }
+.control-dock { align-content: start; grid-auto-rows: max-content; }
+.control-dock .review-operation { justify-content: center; min-height: 34px; }
+.app-header .quick-stop { font-size: .8rem; }
+.app-header .system-controls:has(.quick-stop) { flex-shrink: 0; }
+@media (max-width: 540px) {
+  .app-header:has(.quick-stop) .platform-name h1 { display: none; }
 }

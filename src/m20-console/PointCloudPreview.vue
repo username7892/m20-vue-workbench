@@ -5,10 +5,16 @@ import type { createPointCloudView } from './pointCloudView'
 import { readMapPointCloud } from './readMapAssets'
 
 const props = defineProps<{ mapId?: string }>()
+const labels = { idle: '', loading: '加载中', ready: '已显示', empty: '暂无点云', error: '不可用' }
+type CloudPhase = keyof typeof labels
+const emit = defineEmits<{
+  cloudState: [state: { id: string; phase: CloudPhase; message: string }]
+}>()
 const panel = ref<HTMLElement>()
 const viewport = ref<HTMLElement>()
 const pointSize = ref(1.8)
 const reload = ref(0)
+const phase = ref<CloudPhase>('idle')
 const message = ref('请选择地图')
 const count = ref(0)
 const heightRange = ref('')
@@ -16,22 +22,31 @@ const gridStep = ref('')
 const fullscreen = ref(false)
 const canFullscreen = document.fullscreenEnabled
 let view: ReturnType<typeof createPointCloudView> | undefined
+let generation = 0
 
-watch([() => props.mapId, reload], async ([mapId], _, onCleanup) => {
-  count.value = 0
-  message.value = mapId ? '正在加载处理后的点云…' : '请选择地图'
-  if (!mapId) return
+watch([() => props.mapId, reload], async ([mapId, refresh], _, onCleanup) => {
+  const current = ++generation
   const request = new AbortController()
   const { signal } = request
+  const valid = () => !signal.aborted && current === generation && props.mapId === mapId && refresh === reload.value
+  function report(state: CloudPhase, text: string) {
+    if (!valid()) return
+    if (state !== 'ready') count.value = 0
+    phase.value = state
+    message.value = text
+    emit('cloudState', { id: mapId || '', phase: state, message: text })
+  }
   onCleanup(() => {
     request.abort()
     view?.dispose()
     view = undefined
   })
+  if (!mapId) return report('idle', '请选择地图')
+  report('loading', `正在加载 ${mapId} 的点云…`)
+  let xyz: Float32Array
   try {
-    const response = await fetch(`/api/map/point-cloud/${encodeURIComponent(mapId)}`, { signal })
-    if (signal.aborted) return
-    let xyz: Float32Array
+    const response = await fetch(`/api/map/point-cloud/${encodeURIComponent(mapId)}`, { signal, cache: 'no-store' })
+    if (!valid()) return
     if (response.status === 204 || response.status === 404) {
       xyz = (await readMapPointCloud(mapId, signal)).points
     } else {
@@ -48,22 +63,35 @@ watch([() => props.mapId, reload], async ([mapId], _, onCleanup) => {
         xyz[index] = value
       }
     }
-    const renderer = await import('./pointCloudView')
-    if (signal.aborted || !viewport.value) return
-    try {
-      view = renderer.createPointCloudView(viewport.value, xyz, pointSize.value)
-    } catch {
-      message.value = '无法开启 3D 渲染，请检查浏览器 WebGL 设置'
-      return
-    }
-    heightRange.value = view.heightRange
-    gridStep.value = view.gridStep
-    count.value = xyz.length / 3
-    message.value = ''
+    if (!xyz.length || xyz.length % 3 !== 0) throw new Error('Invalid point count')
   } catch (error) {
-    if (!signal.aborted) message.value = error instanceof HttpError && error.status === 404 ? '此地图暂无点云' : '点云加载失败，请刷新重试'
+    if (error instanceof HttpError && error.status === 404) return report('empty', `${mapId} 暂无点云`)
+    return report('error', `${mapId} 的点云读取失败，请刷新重试`)
   }
-}, { immediate: true, flush: 'post' })
+  if (!valid()) return
+  function renderError() {
+    if (!valid()) return
+    view?.dispose()
+    view = undefined
+    report('error', '无法开启 3D 渲染，请检查浏览器 WebGL 设置')
+  }
+  try {
+    const renderer = await import('./pointCloudView')
+    if (!valid() || !viewport.value) return
+    view = renderer.createPointCloudView(viewport.value, xyz, pointSize.value, {
+      onFirstFrame() {
+        if (!valid() || !view) return
+        heightRange.value = view.heightRange
+        gridStep.value = view.gridStep
+        count.value = xyz.length / 3
+        report('ready', '')
+      },
+      onError: renderError,
+    })
+  } catch {
+    renderError()
+  }
+}, { immediate: true })
 
 watch(pointSize, size => view?.setPointSize(size))
 
@@ -87,8 +115,9 @@ onBeforeUnmount(() => document.removeEventListener('fullscreenchange', syncFulls
 <template>
   <section ref="panel" class="cloud-preview" aria-label="3D 点云预览">
     <header class="cloud-header">
-      <h3>3D 点云</h3>
-      <button v-if="canFullscreen" type="button" :disabled="!count" @click="toggleFullscreen">
+      <h3>3D 点云<template v-if="mapId"> · <span class="map-name">{{ mapId }}</span></template></h3>
+      <small v-if="mapId" :data-phase="phase">{{ labels[phase] }}</small>
+      <button v-if="canFullscreen" type="button" :disabled="!count && !fullscreen" @click="toggleFullscreen">
         {{ fullscreen ? '退出全屏' : '全屏' }}
       </button>
     </header>
@@ -100,9 +129,8 @@ onBeforeUnmount(() => document.removeEventListener('fullscreenchange', syncFulls
         <span class="point-count">{{ count.toLocaleString('zh-CN') }} 点</span>
       </div>
     </div>
-    <div class="cloud-meta">
-      <span v-if="mapId" class="map-name" :title="mapId">{{ mapId }}</span>
-      <span v-if="count" class="height-legend" :title="`按点的高度着色：${heightRange}`">
+    <div v-if="count" class="cloud-meta">
+      <span class="height-legend" :title="`按点的高度着色：${heightRange}`">
         高度 <i></i><small>{{ heightRange }}</small>
       </span>
     </div>
@@ -120,18 +148,19 @@ onBeforeUnmount(() => document.removeEventListener('fullscreenchange', syncFulls
 .cloud-preview { margin-top: 18px; padding: 12px; border: 1px solid var(--ui-line, #344553); border-radius: 8px; background: var(--ui-inset, #111d29); }
 .cloud-header, .cloud-actions, .cloud-meta, .height-legend { display: flex; align-items: center; gap: 7px; }
 .cloud-header { justify-content: space-between; margin-bottom: 8px; }
-.cloud-header h3 { margin: 0; font-size: 14px; }
+.cloud-header h3 { margin: 0; min-width: 0; overflow-wrap: anywhere; font-size: 14px; }
+.cloud-header > small { margin-right: auto; flex-shrink: 0; color: var(--ui-muted, #a4b8cd); }
+.cloud-header > small[data-phase=error] { color: var(--ui-danger, #f2ab94); }
 .cloud-preview button { min-height: 34px; padding: 4px 8px; font-size: 12px; white-space: nowrap; }
 .cloud-stage { position: relative; overflow: hidden; border: 1px solid #2b4459; border-radius: 6px; background: radial-gradient(ellipse at 50% 40%, #172e43, #08121e 78%); }
 .cloud-viewport { height: 94px; }
 .cloud-viewport.ready { height: 256px; }
 .cloud-viewport :deep(canvas) { display: block; width: 100%; height: 100%; cursor: grab; }
 .cloud-viewport :deep(canvas:active) { cursor: grabbing; }
-.cloud-status { position: absolute; inset: 0; display: grid; place-items: center; padding: 10px; color: #a4b8cd; text-align: center; }
+.cloud-status { position: absolute; inset: 0; display: grid; place-items: center; padding: 10px; overflow: auto; overflow-wrap: anywhere; color: #a4b8cd; text-align: center; }
 .cloud-overlay { position: absolute; inset: auto 8px 7px; display: flex; justify-content: space-between; pointer-events: none; }
 .cloud-overlay span { padding: 1px 5px; background: #08121ed9; border-radius: 3px; color: #c3d6e8; font: 10px/1.7 ui-monospace, monospace; }
 .cloud-meta { justify-content: space-between; flex-wrap: wrap; margin-top: 7px; font-size: 11px; color: var(--ui-muted, #a4b8cd); }
-.map-name { overflow: hidden; max-width: 100%; text-overflow: ellipsis; white-space: nowrap; }
 .height-legend i { width: 39px; height: 5px; border-radius: 4px; background: linear-gradient(90deg, #477be0, #56d5e5, #a4efc6, #ffe191); }
 .height-legend small { font-size: inherit; white-space: nowrap; }
 .cloud-actions { flex-wrap: wrap; margin-top: 8px; }

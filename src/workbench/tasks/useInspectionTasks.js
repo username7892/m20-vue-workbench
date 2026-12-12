@@ -2,11 +2,16 @@ import { ref } from 'vue'
 
 const storageKey = 'm20-inspection-tasks-v1'
 
+// The same cache also holds supplemental data for real GOS routes.
+export function isSimulationTask(task) {
+  return !task.gosRouteId
+}
+
 function loadTasks() {
   try {
     const saved = JSON.parse(localStorage.getItem(storageKey) || 'null')
     if (Array.isArray(saved)) {
-      return saved.map(task => task.status === 'running' ? { ...task, status: 'paused' } : task)
+      return saved.map(task => isSimulationTask(task) && task.status === 'running' ? { ...task, status: 'paused' } : task)
     }
   } catch { /* 首次访问或缓存不可读时使用演示任务。 */ }
   return [{
@@ -20,9 +25,16 @@ export function useInspectionTasks() {
   const tasks = ref(loadTasks())
   const storageError = ref('')
 
-  function persist() {
+  function persist(source) {
     try {
-      localStorage.setItem(storageKey, JSON.stringify(tasks.value))
+      let rows = tasks.value
+      if (source === 'simulation') {
+        // A point timer may outlive edits to a real route in another tab.
+        // Keep the latest linked records, including additions and deletions.
+        const stored = JSON.parse(localStorage.getItem(storageKey) || '[]')
+        rows = [...rows.filter(isSimulationTask), ...stored.filter(task => !isSimulationTask(task))]
+      }
+      localStorage.setItem(storageKey, JSON.stringify(rows))
       storageError.value = ''
     } catch {
       storageError.value = '浏览器无法保存任务。刷新页面后，本次改动可能丢失。'

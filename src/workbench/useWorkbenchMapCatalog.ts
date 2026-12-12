@@ -13,10 +13,13 @@ export function useWorkbenchMapCatalog(enabled: Ref<boolean>) {
   const catalogReadAt = ref(0)
   let reader: { controller: AbortController; pending?: Promise<void> } | null = null
 
-  function refresh() {
+  function refresh(force = false): Promise<void> {
     const current = reader
     if (!current) return Promise.resolve()
-    if (current.pending) return current.pending
+    if (current.pending) {
+      if (!force) return current.pending
+      return current.pending.then(() => reader === current ? refresh() : undefined)
+    }
     current.pending = request<WorkbenchMapCatalog>('/api/workbench/maps', {signal: current.controller.signal}, 17000)
       .then(data => {
         if (current.controller.signal.aborted) return

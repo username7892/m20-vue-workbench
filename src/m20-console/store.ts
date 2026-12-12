@@ -1,74 +1,92 @@
 import { reactive, watch, type InjectionKey } from 'vue'
 import {rememberPatrolRoute} from './patrolRoutePreference'
-import { HttpError, request, requestId, startTask, taskAction } from './api'
-import { createPoller, createResource } from './polling'
+import { HttpError, request, requestId, startTask, taskAction, taskRequest } from './api'
+import { createPoller, createResource, type Resource } from './polling'
 import { createDirectControl } from './directControl'
 import { createConfigurationControl } from './configuration'
+import { createControlSession, type ReadScope } from './controlSession'
+import { verified, scheduleReadBlock } from './capabilities'
+import { matchesRouteBinding } from './routeMaps'
 import { scheduleMotionBlock } from './patrolSchedule'
+import { createSettingsOperations, initialSettingsState } from './settingsOperations'
+export type { SettingsKind } from './settingsOperations'
 import type { RfidConnection } from './rfidFeedback'
+import { createRfidAccess } from './rfidAccess'
+import { createAlertHistory, type RecentAlert } from './detectionStatus'
 import type { MapSession,PatrolSchedule,DockPreview } from './types'
-import type { Health, Robot, Route, RouteMapBinding, Task, MapMetadata, MapOption, Video, Rfid, Person, TaskMode, TaskAction, DetectionStreams, HelmetAlert } from './types'
+import type { Health, Robot, Route, RouteMapBinding, Task, MapMetadata, MapOption, Video, TaskMode, TaskAction, DetectionStreams } from './types'
 
-interface PendingLaunch { routeId: string; mode: TaskMode; key: string;autonomousPatrol?:boolean;dockCoordinateRevision?:number;mapKey?:string;routeVersion?:number;faceRecordedDock?:boolean }
-export type SettingsKind = 'rfid' | 'detection' | 'scan'
-function object(value: unknown): value is Record<string, unknown> { return value !== null && typeof value === 'object' && !Array.isArray(value) }
-function cameraFlags(value: unknown) { return object(value) && ['front', 'rear', 'lowlight'].every(key => typeof value[key] === 'boolean') }
-function validSettings(kind: SettingsKind, value: unknown) {
-  if (!object(value)) return false
-  if (kind === 'rfid') return typeof value.enabled === 'boolean' && typeof value.serverManaged === 'boolean'
-  if (kind === 'detection') return typeof value.yolo === 'boolean' && cameraFlags(value.cameras) && cameraFlags(value.detectorReady)
-  return typeof value.id === 'string' && !!value.id && typeof value.deviceId === 'string' && typeof value.state === 'string' && typeof value.expiresAt === 'string'
+interface LaunchOptions {
+  dockCoordinateRevision?: number
+  mapKey?: string
+  routeVersion?: number
+  faceRecordedDock?: boolean
 }
+interface PendingLaunch extends LaunchOptions {
+  routeId: string
+  mode: TaskMode
+  key: string
+  autonomousPatrol?: boolean
+  dockMapId?: number
+  backendId?: string
+  deviceId?: string
+  request?: ReturnType<typeof taskRequest>
+  malformed?: boolean
+}
+const fresh = (resource: Resource<unknown>) =>
+  !resource.stale && !resource.loading && !resource.error && Date.now() - resource.updatedAt < 15000
 const pendingStorageKey = 'm20-v2-pending-launch'
 const sendingLaunches = reactive(new Set<string>())
 function restorePending(): PendingLaunch | null {
-  try { const value = JSON.parse(sessionStorage.getItem(pendingStorageKey) || 'null'); return value && typeof value.routeId === 'string' && typeof value.key === 'string' && ['PATROL', 'CHARGE'].includes(value.mode) ? value : null } catch { return null }
+  try {
+    const raw = sessionStorage.getItem(pendingStorageKey)
+    if (!raw) return null
+    const value = JSON.parse(raw)
+    if (value?.routeId && typeof value.routeId === 'string' && value.key && typeof value.key === 'string'
+      && ['PATROL', 'CHARGE'].includes(value.mode)) return value
+  } catch { /* Legacy and unreadable records must not authorize a second launch. */ }
+  return { routeId: '未知路线', key: '未知请求', mode: 'PATROL', malformed: true }
 }
 export function createConsoleStore({ mapControlsOnly = false } = {}) {
-  const state = reactive({
-    health: createResource<Health>(), robot: createResource<Robot>(), routes: createResource<Route[]>(), task: createResource<Task>(),
+  const health = reactive(createResource<Health>())
+  const rfid = createRfidAccess()
+  const session = createControlSession(health, mapControlsOnly ? 'map' : 'full')
+  const state = Object.assign(session, reactive({
+    health, robot: createResource<Robot>(), routes: createResource<Route[]>(), task: createResource<Task>(),
     routeMaps: createResource<RouteMapBinding[]>(),
-    map: createResource<MapMetadata>(), maps: createResource<MapOption[]>(), video: createResource<Video>(), detections: createResource<DetectionStreams>(), rfid: createResource<Rfid>(), people: createResource<Person[]>(),
+    map: createResource<MapMetadata>(), maps: createResource<MapOption[]>(), video: createResource<Video>(), detections: createResource<DetectionStreams>(), rfid: rfid.reading,
     mapSession:createResource<MapSession>(),schedule:createResource<PatrolSchedule>(),rfidConnection:createResource<RfidConnection>(),
     busy: false, operationError: '', operationMessage: '', refreshing: false, now: Date.now(), pendingLaunch: restorePending(),dockPreview:null as DockPreview|null,
-    helmetAlert: null as HelmetAlert | null,
-    settingsOperation: { pending: false, uncertain: false, kind: null as SettingsKind | null, error: '', message: '', version: 0 },
-  })
-  // Read acknowledgment belongs to the console session, not a particular page.
-  // Object IDs are reused across frames; include source timestamps in event identity.
-  let alertWatermark = -Infinity
-  const seenAtWatermark = new Set<string>()
+    helmetAlert: null as RecentAlert | null,
+    ...initialSettingsState(),
+  }))
+  const readAlert = createAlertHistory()
   const stopAlerts = watch(() => state.detections.data, snapshot => {
-    const items = snapshot?.items?.filter(item => item.safetyStatus === 'NO_HELMET' && Number.isFinite(Date.parse(item.receivedAt)))
-      .sort((a,b) => Date.parse(b.receivedAt) - Date.parse(a.receivedAt)) || []
-    if (!items.length) return
-    const newest = Date.parse(items[0]!.receivedAt)
-    if (newest < alertWatermark) return
-    if (newest > alertWatermark) { alertWatermark = newest; seenAtWatermark.clear() }
-    const events = items.filter(item => Date.parse(item.receivedAt) === newest)
-      .map(item => ({item,key:JSON.stringify([item.camera,item.id,item.observedAt,item.receivedAt])}))
-    const unseen = events.find(event => !seenAtWatermark.has(event.key))
-    events.forEach(event => seenAtWatermark.add(event.key))
-    if (unseen) state.helmetAlert = {...unseen,acknowledged:false}
+    const next = readAlert(snapshot, Date.now())
+    if (next) state.helmetAlert = next
   }, {flush:'sync'})
   let disposed = false
   const stopDockPreview = watch(()=>JSON.stringify([state.maps.data?.filter(m=>m.active).map(m=>m.id).sort(),state.maps.stale,state.mapSession.data?.mapping]),()=>{state.dockPreview=null},{flush:'sync'})
-  const direct = createDirectControl(state, () => disposed)
-  const config=createConfigurationControl(state,()=>disposed,()=>direct.directOperation.uncertain)
+  const inactive = () => disposed || state.blocked()
+  const direct = createDirectControl(state, inactive)
+  const config = createConfigurationControl(state, inactive, () => direct.directOperation.uncertain)
+  const { dispose: disposeSettings, ...settings } = createSettingsOperations(state, inactive,
+    () => direct.directOperation.uncertain || config.configuration.uncertain, refreshFresh, rfid.reset)
   let readController: AbortController | undefined
   let readBatch: Promise<void> | undefined
+  let polling = false
+
   function syncPendingLaunch() {
-    if (state.busy) return
-    try {
-      const pending = sessionStorage.getItem(pendingStorageKey) ? restorePending() : null
-      if (pending?.key !== state.pendingLaunch?.key) state.pendingLaunch = pending
-    } catch { /* Keep the pending request if session storage becomes inaccessible. */ }
+    if (!state.busy && !state.pendingLaunch) state.pendingLaunch = restorePending()
   }
-  // Serialize read batches. A mutation invalidates pending task reads before writing.
   function refresh() {
-    if (disposed) return Promise.resolve()
+    if (disposed || state.scope === 'paused') return Promise.resolve()
     if (!readBatch) readBatch = readStatus().finally(() => { readBatch = undefined })
     return readBatch
+  }
+  async function refreshFresh() {
+    if (readBatch) await readBatch
+    await refresh()
   }
   async function readStatus() {
     syncPendingLaunch()
@@ -77,8 +95,8 @@ export function createConsoleStore({ mapControlsOnly = false } = {}) {
     const controller = readController = new AbortController()
     async function load<T>(resource: ReturnType<typeof createResource<T>>, path: string) {
       const version = resource.version
-      try { const data = await request<T>(path, { signal: controller.signal }); if (!disposed) resource.accept(data, version) }
-      catch (error) { if (!disposed) resource.fail(error, version) }
+      try { const data = await request<T>(path, { signal: controller.signal }); if (!disposed && !controller.signal.aborted) resource.accept(data, version) }
+      catch (error) { if (!disposed && !controller.signal.aborted) resource.fail(error, version) }
     }
     try {
       const reads = [
@@ -88,104 +106,81 @@ export function createConsoleStore({ mapControlsOnly = false } = {}) {
         load(state.routes, '/api/routes'),load(state.routeMaps, '/api/workbench/route-maps'),
         load(state.mapSession,'/api/internal/session'),load(state.schedule,'/api/patrol/schedule'),
       ]
-      if (!mapControlsOnly) reads.push(
+      if (state.scope === 'full') reads.push(
         load(state.map, '/api/map/metadata'), load(state.video, '/api/system/video'),
-        load(state.detections, '/api/detections'), load(state.rfid, '/api/rfid/status'),
-        load(state.rfidConnection, '/api/rfid/scans/current'), load(state.people, '/api/rfid/people'),
+        load(state.detections, '/api/detections'), rfid.refresh(),
+        ...(state.scanChecking ? [] : [load(state.rfidConnection, '/api/rfid/scans/current')]),
       )
       await Promise.all(reads)
     } finally { state.refreshing = false; state.now = Date.now() }
   }
   const poller = createPoller(refresh, 3000)
-  let checkedScanVersion = -1
-  let checkedScanIdle = false
-  let checkedScanAt = 0
-  // This lock belongs to the console session. Drawer disposal never cancels a
-  // dispatched write or drops uncertainty about whether the backend accepted it.
-  async function writeSettings(kind: SettingsKind, payload?: unknown) {
-    if (disposed || state.busy || direct.directOperation.uncertain || config.configuration.uncertain || state.pendingLaunch || state.settingsOperation.pending || state.settingsOperation.uncertain) return null
-    if (kind !== 'scan' && state.task.data && !['FAILED', 'CANCELED', 'SUCCEEDED'].includes(state.task.data.status)) return null
-    const operation = state.settingsOperation
-    state.busy = true; operation.pending = true; operation.kind = kind; operation.error = ''; operation.message = ''; operation.version++
-    try {
-      const path = kind === 'scan' ? '/api/rfid/scans' : kind === 'rfid' ? '/api/rfid/auto-scan' : '/api/detections/armed'
-      const value = await request(path, { method: 'POST', ...(kind === 'scan' ? {} : { body: JSON.stringify(payload) }) })
-      if (!validSettings(kind, value)) throw new Error('写入响应字段缺失或类型错误')
-      operation.message = kind === 'scan' ? '读卡请求已下发，不等于已读到标签；请查看读卡反馈。' : '已应用后端返回的设置；实际设备状态请以下方反馈为准。'
-      return value
-    } catch (error) {
-      operation.uncertain = !(error instanceof HttpError) || error.status >= 500 || error.status === 408
-      const detail = error instanceof Error ? error.message : String(error)
-      operation.error = operation.uncertain ? `${detail}。写入结果未知，请重新读取对应状态并核对反馈；不要重复下发。` : detail
-      return null
-    } finally { operation.pending = false; state.busy = false }
-  }
-  function confirmSettingsRead(kind: SettingsKind, value: unknown, readVersion: number | null) {
-    const operation = state.settingsOperation
-    if (readVersion === null || operation.version !== readVersion || operation.pending || !operation.uncertain || operation.kind !== kind) return
-    if (kind === 'scan') {
-      // The POST did not yield a trustworthy job ID. The current-job endpoint
-      // has no request correlation key, so even a completed job cannot prove
-      // that this particular request completed. Report it without unlocking.
-      checkedScanIdle = false
-      if (!object(value) || typeof value.online !== 'boolean' || (value.job !== null && !validSettings('scan', value.job))) return
-      const job = object(value.job) ? value.job : null
-      operation.message = job ? `扫描任务反馈：${job.id} · ${job.state}` : '当前未返回扫描任务'
-      checkedScanVersion = operation.version
-      checkedScanIdle = !job || ['COMPLETED', 'TIMEOUT'].includes(String(job.state))
-      checkedScanAt = Date.now()
-      if (!operation.error.includes('无法确认')) operation.error += ' 无法确认当前任务与本次请求的关联，保留操作锁；请通过设备侧核对，不要重复下发。'
+  function setScope(scope: ReadScope) {
+    if (disposed) return
+    if (state.scope !== scope) {
+      state.invalidateOperations()
+      state.scope = scope
+      readController?.abort()
+      rfid.reset()
+      for (const resource of [state.health, state.robot, state.maps, state.map, state.routes, state.routeMaps,
+        state.task, state.schedule, state.mapSession, state.video, state.detections, state.rfidConnection]) {
+        resource.invalidate()
+        resource.stale = true
+      }
+    }
+    if (scope === 'paused') {
+      polling = false
+      poller.stop()
       return
     }
-    if (!validSettings(kind, value)) return
-    operation.uncertain = false; operation.error = ''; operation.message = '已重新读取对应设置，请核对当前值；此前请求结果不视为成功确认。'
+    if (!polling) {
+      polling = true
+      const previous = readBatch
+      poller.start()
+      if (previous) void refreshFresh()
+    } else if (readController?.signal.aborted) void refreshFresh()
   }
-  function canReleaseUncertainScan() {
-    const operation = state.settingsOperation
-    const now = Date.now()
-    return !disposed && !!operation.message && operation.kind === 'scan' && operation.uncertain && !operation.pending && !state.busy && !state.pendingLaunch
-      && checkedScanVersion === operation.version && checkedScanIdle && now - checkedScanAt <= 15000
-      && !state.task.stale && !state.task.error && !state.task.loading && (!state.task.data || ['FAILED', 'CANCELED', 'SUCCEEDED'].includes(state.task.data.status))
-      && !state.health.stale && !state.health.error && state.health.data?.status === 'UP' && now - state.health.updatedAt <= 15000
-      && !state.robot.stale && !state.robot.error && !!state.robot.data?.reachable && !state.robot.data.stale && now - state.robot.updatedAt <= 15000
-  }
-  function releaseUncertainScan(confirmed: boolean) {
-    if (!confirmed || !canReleaseUncertainScan()) return false
-    state.settingsOperation.uncertain = false
-    state.settingsOperation.error = `此前未知原因（人工解除等待不表示成功）：${state.settingsOperation.error.replace('保留操作锁', '此前保留操作锁')}`
-    state.settingsOperation.message += '。已在设备侧核对并人工解除等待；仅确认当前无运行扫码，不等于读卡通过，原请求仍无法关联。'
-    return true
+  function stop() {
+    setScope('paused')
+    disposed = true
+    stopAlerts()
+    stopDockPreview()
+    disposeSettings()
   }
   async function control(run: () => Promise<Task | null>) {
-    if (state.busy || disposed) return
+    if (state.busy || inactive()) return
     state.busy = true; state.operationError = ''; state.operationMessage = ''; state.task.invalidate()
     try {
       const task = await run()
       if (!disposed) { state.task.accept(task); state.operationMessage = '后端已接受请求；实际执行状态请以下方任务及机器人反馈为准。' }
     } catch (error) {
-      if (!disposed) { state.operationError = error instanceof Error ? error.message : String(error); state.task.fail(error) }
-    } finally { if (!disposed) { state.busy = false; void refresh() } }
+      if (!disposed) {
+        state.invalidateOperations()
+        state.operationError = error instanceof Error ? error.message : String(error)
+        state.task.fail(error)
+      }
+    } finally { if (!disposed) { state.busy = false; void refreshFresh() } }
   }
   async function sendLaunch(pending: PendingLaunch) {
     if (sendingLaunches.has(pending.key)) return
     sendingLaunches.add(pending.key)
     const run = async () => {
       try {
-        const result = await startTask(pending.routeId, pending.mode, true, pending.key,pending.autonomousPatrol??pending.mode==='PATROL',pending.dockCoordinateRevision,
-          pending.faceRecordedDock ? { routeVersion: pending.routeVersion, mapKey: pending.mapKey } : undefined)
-        if (!result) throw new Error('启动请求未返回任务，结果未知')
+        if (!pending.request) throw new Error('原始请求记录不完整，请人工核对')
+        const result = await startTask(pending.request, pending.key)
+        if (!result?.id || !result.status || result.route?.id !== pending.routeId || result.route.version !== pending.routeVersion) {
+          throw new Error('任务回执与原请求无法关联，请核对设备，禁止重复启动')
+        }
         if(pending.mode==='PATROL')rememberPatrolRoute(pending.routeId)
-        state.pendingLaunch = null
         sessionStorage.removeItem(pendingStorageKey)
+        state.pendingLaunch = null
         return result
       } catch (error) {
-        // Network errors, timeouts and 5xx may occur after the command was accepted.
-        // Only a definite client rejection allows a new launch key.
-        if (error instanceof HttpError && error.status >= 400 && error.status < 500 && error.status !== 408) {
-          state.pendingLaunch = null; sessionStorage.removeItem(pendingStorageKey)
-          if (error.status === 409 && error.message.includes('回充接近点已变化或尚未预览')) {
-            throw new Error('回充接近点版本刚更新，请再次点击启动按钮，重新核对并确认')
-          }
+        // A conflict can describe an earlier write. Without a correlated
+        // receipt it must not make a second launch key available.
+        if (error instanceof HttpError && error.status >= 400 && error.status < 500 && ![408, 409].includes(error.status)) {
+          sessionStorage.removeItem(pendingStorageKey)
+          state.pendingLaunch = null
         }
         throw error
       }
@@ -194,80 +189,141 @@ export function createConsoleStore({ mapControlsOnly = false } = {}) {
     finally { sendingLaunches.delete(pending.key) }
   }
   function canCheckLaunch(key: string) {
-    return !disposed && !state.busy && state.pendingLaunch?.key === key && !sendingLaunches.has(key)
+    return !inactive() && !state.busy && state.pendingLaunch?.key === key && !sendingLaunches.has(key)
   }
   async function checkLaunch(key: string) {
     syncPendingLaunch()
     if (!canCheckLaunch(key)) throw new Error('上次启动仍在处理或记录已变化，请稍后核对')
+    const epoch = state.actionEpoch
     const current = await request<Task>('/api/tasks/active')
     syncPendingLaunch()
-    if (!canCheckLaunch(key)) throw new Error('启动记录已变化，请重新核对')
+    if (state.actionEpoch !== epoch || !canCheckLaunch(key)) throw new Error('页面或启动记录已变化，请重新核对')
     if (current && (!current.id || !current.status)) throw new Error('任务状态响应不完整，请重新核对')
     state.task.invalidate()
     state.task.accept(current)
     return current
   }
   async function dismissLaunch(key: string, confirmed: boolean) {
-    if (!confirmed || await checkLaunch(key)) return false
-    if (!canCheckLaunch(key) || restorePending()?.key !== key) return false
+    const valid = state.beginOperation()
+    const pending = state.pendingLaunch
+    if (!confirmed || !pending || pending.malformed ||
+      (pending.deviceId && pending.deviceId !== verified.deviceId) ||
+      (pending.backendId && pending.backendId !== verified.backendId) || await checkLaunch(key)) return false
+    if (!valid() || !canCheckLaunch(key) || restorePending()?.key !== key || !fresh(state.robot)
+      || !state.robot.data?.reachable || state.robot.data.stale || !fresh(state.health) || state.health.data?.status !== 'UP') return false
     sessionStorage.removeItem(pendingStorageKey)
     state.pendingLaunch = null
     state.operationError = ''
+    state.operationMessage = '已人工核对并解除本地等待，不表示任务成功、失败或取消。'
     return true
+  }
+  async function bindRouteMap(route: Route, mapKey: string, valid?: () => boolean) {
+    if (valid && !valid()) throw new Error('页面或操作已变更，请重新核对所属地图')
+    const result = await config.writeConfiguration(async () => {
+      state.routeMaps.invalidate()
+      state.routeMaps.stale = true
+      const binding = await request<RouteMapBinding>('/api/workbench/route-maps/' + encodeURIComponent(route.id), {
+        method: 'PUT', body: JSON.stringify({ mapKey, routeVersion: route.version }),
+      })
+      if (!binding || !matchesRouteBinding(route, [binding], mapKey)) throw new Error('地图绑定响应无效，请重新读取')
+      await refreshFresh()
+      const current = state.routes.data?.find(r => r.id === route.id)
+      if (!fresh(state.routes) || !fresh(state.routeMaps) || current?.version !== route.version || !matchesRouteBinding(route, state.routeMaps.data, mapKey)) {
+        throw new Error('地图绑定尚未同步，请读取服务器版本核对')
+      }
+    }, false, 'routes', { routeId: route.id, revision: route.version, mapKey })
+    if (!result.ok) throw new Error(config.configuration.error)
+  }
+  function motionBlock() {
+    const reason = direct.directBlock()
+    if (reason) return reason
+    if (state.picking) return '请先结束重定位点选'
+    if (!fresh(state.mapSession) || state.mapSession.data?.mapping !== false) return '建图状态未知或正在建图'
+    if (state.robot.data?.hardwareEmergencyStop !== 0 || state.robot.data.chargeState !== 0) return '请核对实机急停与充电状态'
+    return ''
+  }
+  function chargeBlock() {
+    return !verified.charge ? '当前后端未验证回桩充电' : motionBlock()
+  }
+  function routeForLaunch(routeId: string, mapKey?: string, routeVersion?: number) {
+    if (!mapKey || ![state.routes, state.routeMaps, state.maps].every(fresh)) return null
+    const active = state.maps.data?.filter(m => m.active)
+    const route = state.routes.data?.find(r => r.id === routeId)
+    if (!route?.points?.length || route.version !== routeVersion || active?.length !== 1 || active[0]?.id !== mapKey) return null
+    return matchesRouteBinding(route, state.routeMaps.data, mapKey) ? route : null
+  }
+  async function launch(routeId: string, mode: TaskMode, confirmed: boolean, autonomousPatrol = true, options: LaunchOptions = {}) {
+    syncPendingLaunch()
+    if (!confirmed || !routeId || !['CHARGE','PATROL'].includes(mode)) return
+    const blocked = mode === 'CHARGE' ? chargeBlock() : motionBlock()
+    if (blocked) { state.operationError = blocked; return }
+    const { mapKey, routeVersion, dockCoordinateRevision } = options
+    const route = routeForLaunch(routeId, mapKey, routeVersion)
+    if (!mapKey || !route || routeVersion === undefined) { state.operationError = '活动地图或路线绑定版本发生变化，请重新核对'; return }
+    if (!state.robot.data?.localizationReady || !state.robot.data.navigationReady) { state.operationError = '定位或导航尚未就绪'; return }
+    const needsDock = mode === 'CHARGE' || route.points.some(point => point.pointTask?.action === 'CHARGE')
+    const dockMapId = needsDock ? (mode === 'CHARGE' ? route.points[0] : route.points.at(-1))?.mapId : undefined
+    if (needsDock && (!verified.charge || !Number.isSafeInteger(dockMapId) || !Number.isSafeInteger(dockCoordinateRevision))) {
+      state.operationError = '回桩能力或桩位版本未确认'
+      return
+    }
+    if (mode === 'CHARGE') {
+      const dock = state.dockPreview
+      if (!dock || dock.mapId !== dockMapId || dock.mapKey !== mapKey || dock.revision !== dockCoordinateRevision) {
+        state.operationError = '充电接近点或版本发生变化，请重新核对'
+        return
+      }
+    }
+    const body = taskRequest(routeId, mode, autonomousPatrol, { mapKey, routeVersion, dockCoordinateRevision, dockMapId })
+    const pending = {
+      ...options, routeId, mode, key: requestId(), autonomousPatrol: body.autonomousPatrol, dockMapId,
+      backendId: verified.backendId, deviceId: verified.deviceId, request: body,
+    }
+    try { sessionStorage.setItem(pendingStorageKey, JSON.stringify(pending)) }
+    catch { state.operationError = '无法保存幂等请求，已阻止启动，请启用浏览器会话存储后重试'; return }
+    state.pendingLaunch = pending
+    await sendLaunch(pending)
+  }
+  function act(id: string, action: TaskAction) {
+    if (!fresh(state.task) || state.task.data?.id !== id) { state.operationError = '任务已变更，请重新核对'; return }
+    if (action === 'resume') {
+      const task = state.task.data
+      const reason = scheduleReadBlock(state.schedule) || scheduleMotionBlock(state.schedule.data)
+      const mapKey = state.maps.data?.find(map => map.active)?.id
+      if (reason || direct.directOperation.uncertain || config.configuration.uncertain || state.pendingLaunch ||
+        state.settingsOperation.uncertain || !fresh(state.mapSession) || state.mapSession.data?.mapping !== false ||
+        !fresh(state.health) || !state.health.data?.controlEnabled || !fresh(state.robot) || !state.robot.data?.reachable ||
+        state.robot.data.stale || state.robot.data.hardwareEmergencyStop !== 0 || state.robot.data.chargeState !== 0 ||
+        !state.robot.data.navigationReady || !state.robot.data.localizationReady || task.status !== 'PAUSED' ||
+        (!verified.charge && task.route?.points?.some(point => point.pointTask?.action === 'CHARGE')) ||
+        !routeForLaunch(task.route?.id, mapKey, task.route?.version)) {
+        state.operationError = reason || '继续前请核对任务、设备和地图绑定状态'
+        return
+      }
+    }
+    return control(() => taskAction(id, action, requestId()))
   }
   return Object.assign(state, {
     ...direct,
     ...config,
-    async bindRouteMap(route: Route, mapKey: string) {
-      const binding = await request<RouteMapBinding>('/api/workbench/route-maps/'+encodeURIComponent(route.id), {
-        method:'PUT',body:JSON.stringify({mapKey,routeVersion:route.version}),
-      })
-      if(!binding||binding.routeId!==route.id||binding.mapKey!==mapKey||binding.routeVersion!==route.version)throw new Error('地图绑定响应无效，请重新读取')
-      state.routeMaps.invalidate()
-      state.routeMaps.accept([...(state.routeMaps.data??[]).filter(item=>item.routeId!==route.id),binding])
-    },
-    async selectMap(id:string){
-      const result=await config.writeConfiguration(()=>request('/api/map/selected/'+encodeURIComponent(id),{method:'PUT'}),false,'map-preview')
-      if(result.ok)await refresh()
+    bindRouteMap,
+    async selectMap(id: string) {
+      const result = await config.writeConfiguration(() => request('/api/map/selected/' + encodeURIComponent(id), { method: 'PUT' }),
+        false, 'map-preview', { mapKey: id })
+      if (result.ok) await refreshFresh()
       return result
     },
-    refresh,
-    canCheckLaunch,
-    checkLaunch,
-    dismissLaunch,
-    writeSettings,
-    confirmSettingsRead,
-    canReleaseUncertainScan,
-    releaseUncertainScan,
-    start() { poller.start() },
-    stop() { disposed = true; poller.stop(); readController?.abort(); stopAlerts();stopDockPreview() },
-    acknowledgeHelmetAlert() { if (state.helmetAlert) state.helmetAlert.acknowledged = true },
-    async launch(routeId: string, mode: TaskMode, confirmed: boolean,autonomousPatrol=true, options: {dockCoordinateRevision?: number; mapKey?: string; routeVersion?: number; faceRecordedDock?: boolean} = {}) {
-      syncPendingLaunch()
-      if (state.busy || direct.directOperation.uncertain || config.configuration.uncertain || state.mapSession.data?.mapping || scheduleMotionBlock(state.schedule.data) || state.settingsOperation.pending || state.settingsOperation.uncertain || state.pendingLaunch || disposed || !confirmed || !routeId) return
-      const needsDock=mode==='CHARGE'||state.routes.data?.find(r=>r.id===routeId)?.points.some(p=>p.pointTask?.action==='CHARGE')
-      const dockCoordinateRevision = needsDock ? options.dockCoordinateRevision ?? (options.faceRecordedDock ? undefined : state.dockPreview?.revision) : undefined
-      const pending = { routeId, mode, key: requestId(),autonomousPatrol,dockCoordinateRevision,mapKey:options.mapKey,routeVersion:options.routeVersion,faceRecordedDock:options.faceRecordedDock }
-      try { sessionStorage.setItem(pendingStorageKey, JSON.stringify(pending)) } catch { state.operationError = '无法保存幂等请求，已阻止启动；请启用浏览器会话存储后重试'; return }
-      state.pendingLaunch = pending
-      await sendLaunch(pending)
+    refresh, refreshFresh, setScope,
+    resetRfidAccess: rfid.reset, observeRfidDetails: rfid.observeDetails,
+    canCheckLaunch, checkLaunch, dismissLaunch,
+    ...settings,
+    start() { setScope(mapControlsOnly ? 'map' : 'full') },
+    stop,
+    acknowledgeHelmetAlert(key = state.helmetAlert?.key) {
+      if (state.helmetAlert && state.helmetAlert.key === key) state.helmetAlert.acknowledged = true
     },
-    retryLaunch() {
-      syncPendingLaunch()
-      const pending = state.pendingLaunch
-      if (pending?.mapKey) {
-        const activeMaps = state.maps.data?.filter(map => map.active)
-        const route = state.routes.data?.find(item => item.id === pending.routeId)
-        const binding = state.routeMaps.data?.find(item => item.routeId === pending.routeId)
-        if (state.maps.stale || state.routes.stale || state.routeMaps.stale || activeMaps?.length !== 1
-          || activeMaps[0]?.id !== pending.mapKey || binding?.mapKey !== pending.mapKey || route?.version !== pending.routeVersion) {
-          state.operationError = '活动地图或路线已变化，请先核对上次巡检'
-          return
-        }
-      }
-      if (pending && !state.busy && !direct.directOperation.uncertain && !config.configuration.uncertain && !state.mapSession.data?.mapping && !scheduleMotionBlock(state.schedule.data) && !state.settingsOperation.pending && !state.settingsOperation.uncertain && !disposed) return sendLaunch(pending)
-    },
-    act(id: string, action: TaskAction) { if(action==='resume'&&(direct.directOperation.uncertain||config.configuration.uncertain||state.mapSession.data?.mapping||scheduleMotionBlock(state.schedule.data)||state.settingsOperation.pending||state.settingsOperation.uncertain))return;return control(() => taskAction(id, action, requestId())) },
+    launch, act, chargeBlock,
+    retryLaunch() { state.operationError = '尚未验证原请求去重有效期，仅支持只读核对和人工处理。' },
   })
 }
 export const consoleKey: InjectionKey<ReturnType<typeof createConsoleStore>> = Symbol('console')

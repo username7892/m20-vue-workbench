@@ -76,7 +76,7 @@ async function save() {
     const result=await store.writeConfiguration(async()=>{
       try{return await saveDockCalibration(value,version)}
       catch(error){rejectedConflict=error instanceof HttpError&&error.status===409;throw error}
-    },false,`dock:${id}`)
+    },false,`dock:${id}`,{mapId:id, revision:version})
     if(disposed||id!==props.mapId||seq!==generation)return
     if(result.ok){readDTO.value=result.value;fillDTO(result.value);readState.value='ready';hint.value='服务器已保存此地图的桩位，请核对只读坐标；未下发运动指令。'}
     else if(rejectedConflict){conflict.value=true;hint.value='版本冲突，保留上次读取结果；请重新读取后核对，不能直接重复保存。'}

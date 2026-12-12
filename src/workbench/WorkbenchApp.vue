@@ -1,10 +1,18 @@
 <script setup>
-import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, provide, ref, shallowRef, watch } from 'vue'
 import {
   Activity, BatteryMedium, Bell, Bot, Camera, ClipboardList, Compass, Cpu, Crosshair, ExternalLink, FileClock, Focus, Gamepad2,
   Gauge, Keyboard, Layers3, Map, OctagonAlert, PanelLeftClose, PanelLeftOpen, Pause, Play, Radio,
   RotateCcw, Route, SlidersHorizontal, Users,
 } from 'lucide-vue-next'
+import { createConsoleStore, consoleKey } from '../m20-console/store'
+import { createThemePreference } from '../m20-console/themes'
+import { verified, legacyAvailable } from '../m20-console/capabilities'
+import { mapSwitchRequest } from './workbenchMapSwitch'
+import { isDashboardView, m20Views, readSection, recordPageOnReturn, sectionHistoryState, sectionUrl, reviewTarget } from './workbenchNavigation'
+import LiveDeviceActions from './LiveDeviceActions.vue'
+import QuickStop from '../m20-console/QuickStop.vue'
+import DirectFeedback from '../m20-console/DirectFeedback.vue'
 import AppearanceSettings from './AppearanceSettings.vue'
 import PersonEventsPanel from '../pose-demo/features/pose-demo/PersonEventsPanel.vue'
 import { usePoseDemo } from '../pose-demo/features/pose-demo/usePoseDemo.js'
@@ -35,29 +43,11 @@ const WorkbenchVideoMonitor = defineAsyncComponent(() => import('./WorkbenchVide
 const WorkbenchLiveScene = defineAsyncComponent(() => import('./map/WorkbenchLiveScene.vue'))
 const M20Console = defineAsyncComponent(() => import('../m20-console/M20Console.vue'))
 
-const m20Views = Object.freeze({
-  m20: 'workbench',
-  'm20-tasks': 'tasks',
-  'm20-settings': 'settings',
-  overview: 'overview',
-  maps: 'maps',
-  records: 'records',
-  alerts: 'alerts',
-  robots: 'robots',
-  rfid: 'rfid',
-  personnel: 'personnel',
-})
-const localViews = new Set(['workbench', 'video', 'tasks', 'simulation-tasks', 'settings', 'simulation'])
 const pageTabs = {
   settings: [{ id: 'settings', label: '工作台外观' }, { id: 'm20-settings', label: 'M20 检测设置' }],
 }
 const legacyLinks = {
   'm20-tasks': [{ label: '高级任务与执行日志', path: '/route-tasks.html' }],
-  maps: [{ label: '地图诊断与重定位', path: '/internal.html' }],
-  records: [{ label: '录像回放与导出', path: '/#playback' }, { label: '证据文件归档', path: '/evidence-files.html' }],
-  alerts: [{ label: '异常证据归档', path: '/evidence-files.html' }],
-  robots: [{ label: '设备接入与诊断', path: '/#integration' }],
-  rfid: [{ label: 'RFID 识别归档', path: '/evidence-files.html' }],
 }
 
 function isLocalWorkbench(id) {
@@ -82,23 +72,48 @@ const appearanceKey = 'm20-workbench-appearance'
 const cloudStyleKey = 'm20-workbench-cloud-style'
 const liveViewKey = 'm20-workbench-live-view'
 const collapsed = ref(initialCollapsed())
+const appearanceNotice = ref('')
+const cloudNotice = ref('')
 const appearancePreference = ref(initialAppearance())
 const cloudStyle = ref(initialCloudStyle())
 const systemColorScheme = window.matchMedia('(prefers-color-scheme: dark)')
 const systemAppearance = ref(systemColorScheme.matches ? 'dark' : 'light')
 const appearance = computed(() => appearancePreference.value === 'system' ? systemAppearance.value : appearancePreference.value)
-const activeSection = ref(sectionFromLocation())
+const locationState = shallowRef(readSection(window.location.href))
+const history = window.history
+const entryPosition = () => Number.isSafeInteger(history.state?.m20Position) ? history.state.m20Position : null
+let position = entryPosition() ?? 0
+let restoring = false
+const restorePage = ref(0)
+function replaceEntry(href, records) {
+  history.replaceState(sectionHistoryState(history.state, position, records), '', href)
+}
+if (entryPosition() === null || history.state?.m20Records || locationState.value.href !== window.location.href) {
+  replaceEntry(locationState.value.href)
+}
+const activeSection = computed(() => locationState.value.view)
+const taskRouteId = computed(() => locationState.value.editorId)
+const m20ConsoleRef = ref(null)
+const taskList = ref(null)
+const { theme, select: selectTheme, notice: themeNotice } = createThemePreference()
+const store = createConsoleStore()
+provide(consoleKey, store)
+const readScope = computed(() => Object.hasOwn(m20Views, activeSection.value) ? 'full'
+  : ['workbench', 'tasks'].includes(activeSection.value) ? 'map' : 'paused')
+watch(readScope, value => store.setScope(value), { immediate: true, flush: 'sync' })
+onBeforeUnmount(() => { store.invalidateOperations(); store.stop() })
 const realWorkbench = computed(() => activeSection.value === 'workbench')
 const recordingDestination = ref(null)
 const recordingVisible = computed(() => realWorkbench.value && Boolean(recordingDestination.value))
 const odometry = useWorkbenchOdometry(realWorkbench)
 const realRobot = ref(null)
 const liveDeck = ref(null)
+const liveTab = ref('navigation')
 const liveScene = ref(null)
 const currentMapPicker = ref(null)
 const realTasks = computed(() => activeSection.value === 'tasks')
 const tasksVisible = computed(() => realTasks.value || activeSection.value === 'simulation-tasks')
-const usesRobotMaps = computed(() => realWorkbench.value || realTasks.value || Object.hasOwn(m20Views, activeSection.value))
+const usesRobotMaps = computed(() => readScope.value !== 'paused')
 const { catalog: mapCatalog, catalogError, catalogReadAt, refresh: refreshMapCatalog } = useWorkbenchMapCatalog(usesRobotMaps)
 const mapSwitching = ref(false)
 const liveRouteChoices = computed(() => catalogError.value || mapSwitching.value ? [] : currentMapPicker.value?.mapRoutes ?? [])
@@ -125,6 +140,7 @@ watch(() => activePatrolRoute.value?.id, id => { if (id) selectLiveRoute(id) })
 function selectLiveRoute(id) {
   const key = mapCatalog.value?.activeId
   if (key && liveRouteIds.value.get(key) !== id) {
+    store.invalidateOperations()
     livePatrol.value?.clearStartFeedback()
     liveRouteIds.value.set(key, id)
   }
@@ -138,8 +154,14 @@ watch(() => odometry.value?.mapId, id => {
   if (id && id !== mapCatalog.value?.activeId) void refreshMapCatalog()
 })
 const simulationView = computed(() => activeSection.value === 'simulation')
+const simulationArea = computed(() => simulationView.value || activeSection.value === 'simulation-tasks')
+const simulationStopped = computed(() => simulationArea.value && emergency.value)
 const liveView = ref(initialLiveView())
 const livePicking = ref(false)
+watch(livePicking, picking => {
+  store.invalidateOperations()
+  store.setPicking(picking)
+}, { flush: 'sync' })
 const liveMapping = computed(() => Boolean(currentMapPicker.value?.mapping))
 watch(liveMapping, active => {
   if (active) {
@@ -177,11 +199,10 @@ watch(() => relocationStatus.value?.error, (error, previous) => {
 const localWorkbench = computed(() => isLocalWorkbench(activeSection.value))
 const videoMonitor = computed(() => activeSection.value === 'video')
 const m20Section = computed(() => m20Views[activeSection.value])
-const railSection = computed(() => ({ 'm20-tasks': 'tasks', 'simulation-tasks': 'tasks', 'm20-settings': 'settings', video: 'workbench' }[activeSection.value] || activeSection.value))
+const reviewPage = computed(() => ['records', 'alerts', 'robots'].includes(m20Section.value))
+const railSection = computed(() => ({ 'm20-tasks': 'tasks', 'simulation-tasks': 'simulation', 'm20-settings': 'settings', video: 'workbench' }[activeSection.value] || activeSection.value))
 const currentPageTabs = computed(() => pageTabs[railSection.value])
 const currentLegacyLinks = computed(() => legacyLinks[activeSection.value])
-const taskRouteId = ref(taskRouteFromLocation())
-const focusDock = ref(activeSection.value === 'm20-tasks' && new URLSearchParams(window.location.search).get('focus') === 'dock')
 const tasksOpened = ref(tasksVisible.value)
 const stage = ref(null)
 const controlDock = ref(null)
@@ -208,7 +229,7 @@ const {
   maps: replayMaps, catalogPhase: replayCatalogPhase, canReplay, isReady: replayReady,
   pose: replayPose, grid: replayGrid, cloud: replayCloud,
   inspectionRoute: replayRoute, people: replayPeople, phase: replayPhase, error: replayError,
-  playing: replayPlaying, togglePlayback: toggleReplay, restart: restartReplay, retry: retryReplay,
+  playing: replayPlaying, togglePlayback: toggleReplay, pause: pauseReplay, restart: restartReplay, retry: retryReplay,
 } = usePoseDemo({ selectedMapId: mapId, selectedRoute: route, active: simulationView, autoPlay: false })
 const currentRobotPose = computed(() => showingReplayPose.value && route.value
   ? replayPose.value ?? pose.value
@@ -247,7 +268,6 @@ const railGroups = [
   { label: '作业控制', items: [
     { id: 'overview', label: '巡检总览', icon: Compass },
     { id: 'workbench', label: '实时工作台', icon: Activity },
-    { id: 'm20', label: 'M20 实机工作台', icon: Bot },
   ] },
   { label: '巡检业务', items: [
     { id: 'tasks', label: '巡检任务', icon: Route },
@@ -298,7 +318,7 @@ const rasterLegendColors = computed(() => {
 })
 
 const metrics = computed(() => [
-  { name: '运行状态', value: emergency.value ? '急停' : mapping.value ? '建图中' : running.value ? '巡检中' : replayPlaying.value ? '回放中' : '待机监控', icon: Activity, kind: 'signal' },
+  { name: '运行状态', value: emergency.value ? '模拟急停' : mapping.value ? '建图中' : running.value ? '巡检中' : replayPlaying.value ? '回放中' : '待机监控', icon: Activity, kind: 'signal' },
   { name: '地图尺寸', value: `${map.value.widthCells ?? Math.round(map.value.width / .1)} × ${map.value.heightCells ?? Math.round(map.value.height / .1)}`, icon: Map, kind: 'map' },
   { name: '导航任务', value: running.value ? `${completed.value} / ${route.value.points.length}` : '—', icon: Route, kind: 'route' },
   { name: '底盘速度', value: speed.value.toFixed(2), unit: 'm/s', icon: Gauge, kind: 'speed' },
@@ -340,13 +360,16 @@ watch(appearance, value => {
   themeColor?.setAttribute('content', value === 'light' ? '#eef3f8' : '#08111e')
 }, { immediate: true })
 
-watch(appearancePreference, value => {
-  try { localStorage.setItem(appearanceKey, value) } catch { /* 本次访问仍可切换外观。 */ }
-})
-
-watch(cloudStyle, value => {
-  try { localStorage.setItem(cloudStyleKey, value) } catch { /* 本次访问仍可切换配色。 */ }
-})
+function savePreference(key, value, feedback) {
+  try {
+    localStorage.setItem(key, value)
+    feedback.value = ''
+  } catch {
+    feedback.value = '浏览器无法保存此偏好，仅本次页面有效。'
+  }
+}
+watch(appearancePreference, value => savePreference(appearanceKey, value, appearanceNotice))
+watch(cloudStyle, value => savePreference(cloudStyleKey, value, cloudNotice))
 
 function updateSystemAppearance(event) {
   systemAppearance.value = event.matches ? 'dark' : 'light'
@@ -384,14 +407,14 @@ function initialAppearance() {
   try {
     const saved = localStorage.getItem(appearanceKey)
     if (saved === 'light' || saved === 'system') return saved
-  } catch { /* 使用默认外观。 */ }
+  } catch { appearanceNotice.value = '浏览器存储不可用，外观仅本次页面有效。' }
   return 'dark'
 }
 
 function initialCloudStyle() {
   try {
     if (localStorage.getItem(cloudStyleKey) === 'pose-demo') return 'pose-demo'
-  } catch { /* 使用默认配色。 */ }
+  } catch { cloudNotice.value = '浏览器存储不可用，点云风格仅本次页面有效。' }
   return 'current'
 }
 
@@ -470,10 +493,11 @@ function selectRobot(id) {
 }
 
 function handleEmergency() {
+  if (!simulationArea.value) return
   if (!emergency.value) {
     keyboardEnabled.value = false
     if (mapping.value) setScan(false)
-    if (replayPlaying.value) toggleReplay()
+    pauseReplay()
   }
   toggleEmergency()
 }
@@ -499,57 +523,126 @@ function activateShortcut(id) {
       if (picking.value) pickPose()
     }
     void nextTick(() => showDock(mapDock.value))
-  } else {
-    if (realWorkbench.value) navigateSection('simulation')
+  } else if (id === 'manual' && simulationView.value) {
     deck.value?.openTab('manual')
     void nextTick(() => showDock(controlDock.value))
   }
 }
 
-function sectionFromLocation() {
-  const query = new URLSearchParams(window.location.search)
-  const view = query.get('view')
-  if (view === 'm20-tasks' && query.get('run') !== '1') return 'tasks'
-  return localViews.has(view) || Object.hasOwn(m20Views, view) ? view : 'workbench'
+const destinationNames = {
+  ...Object.fromEntries(railGroups.flatMap(group => group.items.map(item => [item.id, item.label]))),
+  video: '视频监控', 'm20-tasks': '巡检任务', 'simulation-tasks': '仿真巡检任务', 'm20-settings': 'M20 检测设置',
+}
+function canNavigate(next) {
+  if (activeSection.value === 'personnel' && next.view === 'personnel') return true
+  if (m20ConsoleRef.value?.canLeave(destinationNames[next.view]) === false) return false
+  if (tasksVisible.value && (next.view !== activeSection.value || next.editorId !== taskRouteId.value)
+    && taskList.value?.canLeaveEditor() === false) return false
+  return true
 }
 
-function taskRouteFromLocation() {
-  const query = new URLSearchParams(window.location.search)
-  return query.get('route') || ''
-}
-
-function showSection(id, editorId = '') {
-  activeSection.value = id
-  taskRouteId.value = editorId
-  focusDock.value = id === 'm20-tasks' && new URLSearchParams(window.location.search).get('focus') === 'dock'
-  if (!isLocalWorkbench(id)) {
-    if (picking.value) pickPose()
+function showSection(next, page = 0) {
+  store.invalidateOperations()
+  const previous = activeSection.value
+  restorePage.value = page
+  locationState.value = next
+  if (previous !== next.view) {
+    liveTab.value = 'navigation'
+    shortcut.value = 'workbench'
     keyboardEnabled.value = false
     release()
+    if (picking.value && !simulationView.value) pickPose()
   }
   if (tasksVisible.value) tasksOpened.value = true
 }
 
 function syncSection() {
-  showSection(sectionFromLocation(), taskRouteFromLocation())
+  const target = entryPosition()
+  // A cancelled traversal must leave forward entries intact. Ignore only our own return.
+  if (restoring) {
+    restoring = false
+    if (target === position && window.location.href === locationState.value.href) return
+  }
+  const next = readSection(window.location.href)
+  if (!canNavigate(next)) {
+    if (target !== null && target !== position && history.go) {
+      restoring = true
+      history.go(position - target)
+    } else {
+      // No known direction for an old bookmark or third-party history entry.
+      replaceEntry(locationState.value.href)
+    }
+    return
+  }
+  position = target ?? 0
+  const page = target === null ? 0 : recordPageOnReturn(next, history.state)
+  if (target === null || next.href !== window.location.href) {
+    replaceEntry(next.href, page ? { from: next.from, to: next.to, page } : undefined)
+  }
+  showSection(next, page)
 }
 
-function navigateSection(id, { editorId = '', replace = false } = {}) {
-  const url = new URL(window.location.href)
-  if (id !== 'workbench') url.searchParams.set('view', id)
-  else url.searchParams.delete('view')
-  if (editorId) url.searchParams.set('route', editorId)
-  else url.searchParams.delete('route')
-  url.searchParams.delete('edit')
-  if (id === 'm20-tasks') url.searchParams.set('run', '1')
-  else url.searchParams.delete('run')
-  url.searchParams.delete('focus')
-  if (url.href !== window.location.href) {
-    if (replace) window.history.replaceState(null, '', url)
-    else window.history.pushState(null, '', url)
+function forgetRecordPage() {
+  if (!restoring && activeSection.value === 'records') {
+    restorePage.value = 0
+    if (history.state?.m20Records) replaceEntry(locationState.value.href)
   }
-  showSection(id, editorId)
+}
+
+function applyDashboardRange({ view, from, to, page }) {
+  const current = locationState.value
+  if (restoring || view !== current.view || !isDashboardView(view)) return
+  const sameDates = from === current.from && to === current.to
+  if (sameDates && view !== 'records') return
+  // A successful query belongs to this history entry, without leaving the current operation.
+  const href = sameDates ? current.href : sectionUrl(window.location.href, view, { from, to, metric: current.metric }).href
+  replaceEntry(href, view === 'records' ? { from, to, page } : undefined)
+  if (!sameDates) locationState.value = readSection(href)
+}
+
+function navigateSection(id, options = {}) {
+  if (restoring) return false
+  if (id === 'personnel' && activeSection.value === id) return true
+  const next = readSection(sectionUrl(window.location.href, id, options).href)
+  if (!canNavigate(next)) return false
+  if (next.href !== window.location.href) {
+    if (options.replace || id === 'm20') replaceEntry(next.href)
+    else {
+      history.pushState(sectionHistoryState(history.state, position + 1), '', next.href)
+      position++
+    }
+  }
+  showSection(next)
+  if (next.view === 'workbench' && options.tab) void nextTick(() => focusControlTab(options.tab))
   window.scrollTo(0, 0)
+  return true
+}
+
+function openChargeConfirmation() {
+  const route = liveRoute.value
+  if (!route) return focusControlTab('navigation')
+  if (verified.charge && !mapSwitching.value && !store.chargeBlock()) {
+    navigateSection('m20-tasks', { editorId: route.id, mode: 'CHARGE' })
+  }
+}
+
+function focusControlTab(tab) {
+  liveDeck.value?.openTab(tab)
+  void nextTick(() => showDock(controlDock.value))
+}
+function onLiveTab(tab) {
+  liveTab.value = tab
+  store.invalidateOperations()
+  if (tab !== 'navigation') clearLivePick()
+}
+const reviewNeeded = computed(() => store.pendingLaunch || mapSwitchRequest.value
+  || (livePatrol.value?.needsReview && (!store.health.stale || store.settingsOperation.uncertain
+    || store.configuration.uncertain || store.directOperation.uncertain)))
+function reviewOperation() {
+  const target = reviewTarget(store, mapSwitchRequest.value, store.configuration.uncertain
+    ? store.configuration.target?.routeId || liveRoute.value?.id : liveRoute.value?.id)
+  if (target.tab) focusControlTab(target.tab)
+  else navigateSection(target.id, target.options)
 }
 
 function openTaskRoute(id) {
@@ -568,14 +661,20 @@ window.addEventListener('popstate', syncSection)
 onBeforeUnmount(() => window.removeEventListener('popstate', syncSection))
 
 function openRail(item) {
+  if (isDashboardView(item.id) && isDashboardView(activeSection.value)) {
+    const { from, to } = locationState.value
+    navigateSection(item.id, { from, to })
+    return
+  }
   if (item.id === 'tasks') {
     openLiveTaskPage()
     return
   }
   if (isLocalWorkbench(item.id)) {
     const returning = !localWorkbench.value
-    navigateSection(item.id)
+    if (!navigateSection(item.id)) return
     void nextTick(() => {
+      if (activeSection.value !== item.id) return
       if (returning) showDock(mapDock.value)
       else activateShortcut('workbench')
     })
@@ -598,7 +697,7 @@ function choosePose() {
 }
 
 function leaveRoutePlayback() {
-  if (replayPlaying.value) toggleReplay()
+  pauseReplay()
   showingReplayPose.value = false
 }
 
@@ -659,7 +758,11 @@ function setLayer(id, checked) {
 </script>
 
 <template>
-  <div class="app-frame" :class="{ 'rail-collapsed': collapsed, 'app-frame--video': videoMonitor }">
+  <div class="app-frame" :class="{ 'rail-collapsed': collapsed, 'app-frame--video': videoMonitor,
+    'app-frame--review': reviewPage,
+    'app-frame--inspection': tasksVisible || ['tasks', 'maps', 'personnel'].includes(m20Section),
+    'app-frame--simulation': simulationArea,
+    'app-frame--settings': railSection === 'settings' || m20Section === 'rfid' }">
     <a class="skip-link" href="#main">跳到当前页面</a>
     <header class="app-header">
       <div class="platform">
@@ -678,10 +781,12 @@ function setLayer(id, checked) {
         </span>
         <span class="robot-picker">当前机器狗 <b>M20</b></span>
         <span class="system-mode">当前模式 <b>实机</b></span>
+        <QuickStop />
       </div>
-      <div v-else-if="simulationView || activeSection === 'simulation-tasks'" class="system-controls">
-        <button class="button device-switch" type="button" :aria-label="connected ? '断开模拟设备' : '连接模拟设备'" @click="handleConnection">
-          <span class="light" :class="{ online: connected }"></span>{{ connected ? '已连接' : '未连接' }}
+      <div v-else-if="simulationArea" class="system-controls simulation-controls">
+        <button class="button device-switch" type="button" :aria-label="connected ? '断开模拟设备' : '连接模拟设备'"
+          :aria-pressed="connected" @click="handleConnection">
+          <span class="light" :class="{ online: connected }"></span>{{ connected ? '仿真已连接' : '仿真离线' }}
           <time v-if="connectedAt" :datetime="connectedAt.toISOString()" :title="connectedAt.toLocaleString('zh-CN', { hour12: false })">
             {{ connectionClock.format(connectedAt) }}
           </time>
@@ -691,7 +796,7 @@ function setLayer(id, checked) {
             <option v-for="item in robots" :key="item.id" :value="item.id">{{ item.name }}</option>
           </select>
         </label>
-        <span class="system-mode">当前模式 <b>{{ emergency ? '急停' : connected ? '模拟' : '离线' }}</b></span>
+        <span class="simulation-state" :class="{ stopped: emergency }" role="status">{{ emergency ? '模拟急停已触发' : '本地仿真' }}</span>
         <button class="button stop-toggle" type="button" :aria-pressed="emergency" @click="handleEmergency">
           <OctagonAlert :size="17" />{{ emergency ? '解除模拟急停' : '模拟急停' }}
         </button>
@@ -704,17 +809,18 @@ function setLayer(id, checked) {
           <div class="rail-group-label" aria-hidden="true">{{ group.label }}</div>
           <div class="rail-grid">
             <button v-for="item in group.items" :key="item.id" class="rail-entry" type="button"
-              :aria-label="item.label" :title="item.label" :aria-current="item.id === railSection ? 'page' : undefined" @click="openRail(item)">
+              :aria-label="item.id === 'simulation' && simulationStopped ? '仿真测试，模拟急停已触发' : item.label"
+              :title="item.label" :aria-current="item.id === railSection ? 'page' : undefined" @click="openRail(item)">
               <component :is="item.icon" class="rail-entry-icon" :size="18" :stroke-width="1.75" aria-hidden="true" />
               <span class="rail-entry-label" aria-hidden="true">{{ item.label }}</span>
-              <span v-if="!collapsed && item.id === 'alerts' && simulationView && emergency" class="alert-count" aria-label="1 条模拟告警">1</span>
+              <span v-if="item.id === 'simulation' && simulationStopped" class="simulation-badge" aria-hidden="true">{{ collapsed ? '' : '模拟急停' }}</span>
             </button>
           </div>
         </section>
       </nav>
-      <div v-if="simulationView" class="rail-device" :title="`${robot.name} · ${connected ? '模拟在线' : '未连接'}`">
+      <div v-if="simulationArea" class="rail-device" :title="`${robot.name} · ${connected ? '仿真已连接' : '仿真离线'}`">
         <span class="light" :class="{ online: connected }"></span>
-        <div :aria-hidden="collapsed"><b>{{ robot.name }}</b><span>{{ connected ? '模拟在线' : '未连接' }}</span></div>
+        <div :aria-hidden="collapsed"><b>{{ robot.name }}</b><span>{{ connected ? '仿真已连接' : '仿真离线' }}</span></div>
       </div>
     </aside>
 
@@ -725,7 +831,6 @@ function setLayer(id, checked) {
             :aria-pressed="(videoMonitor ? 'video' : shortcut) === item.id" @click="activateShortcut(item.id)">
             <component :is="item.icon" :size="16" :stroke-width="1.8" />{{ item.label }}
           </button>
-          <button class="toolbar-button" type="button" @click="navigateSection('m20')"><Bot :size="16" />M20 实机</button>
         </nav>
         <div v-if="localWorkbench" class="workbench-tools">
           <div class="view-switch" role="group" aria-label="地图模式">
@@ -739,7 +844,8 @@ function setLayer(id, checked) {
         </div>
       </header>
 
-      <WorkbenchVideoMonitor v-if="videoMonitor" />
+      <WorkbenchVideoMonitor v-if="videoMonitor" :detection-preview="locationState.detection"
+        @back="navigateSection('m20-settings')" />
 
       <div v-show="localWorkbench" class="dashboard">
         <section ref="mapDock" class="map-column" :class="{ 'map-column--replay': simulationView && replayScene }" tabindex="-1" aria-label="地图监控">
@@ -817,20 +923,27 @@ function setLayer(id, checked) {
         </section>
 
         <aside ref="controlDock" class="instrument-column control-dock" tabindex="-1" aria-label="巡检控制与设备状态">
+          <template v-if="realWorkbench">
+            <DirectFeedback />
+            <button v-if="reviewNeeded && liveTab !== 'navigation'" type="button" class="button review-operation" @click="reviewOperation">核对操作状态</button>
+          </template>
           <ControlDeck v-if="realWorkbench" ref="liveDeck" live-mode :connected="Boolean(realRobot)" :localized="Boolean(realRobot?.localizationReady)"
             :mapping="liveMapping" :mapping-controls="currentMapPicker?.mappingControls" :pose-map-ready="livePickReady" :picking="livePicking" :candidate="liveCandidate"
             :relocation-status="relocationStatus" :relocation-block="liveRelocationBlock"
             :routes="liveRouteChoices" :route-id="liveRoute?.id ?? ''" :route-status="currentMapPicker?.routeStatus"
             :patrol="livePatrol" :patrol-preflight="livePreflight"
             @route-change="selectLiveRoute" @configure-routes="openLiveTaskPage(true)"
-            @start-route="startLivePatrol" @retry-patrol="livePatrol?.retry()"
+            @start-route="startLivePatrol" @live-tab="onLiveTab" @review-operation="reviewOperation"
             @patrol-action="livePatrol?.act($event)" @refresh-patrol="livePatrol?.refreshPreflight()"
-            @review-pending-launch="livePatrol?.reviewPendingLaunch()" @dismiss-pending-launch="livePatrol?.dismissPendingLaunch()"
             @start-map="currentMapPicker?.startMapping($event)" @save-map="currentMapPicker?.stopMapping()"
             @apply-saved-map="currentMapPicker?.applySavedMap()" @release-map-operation="currentMapPicker?.release()"
             @refresh-map-status="currentMapPicker?.refreshMapStatus()"
             @patrol-control="navigateSection('m20-tasks', { editorId: livePatrol?.active?.route?.id || liveRoute?.id })"
             @pick-pose="toggleLivePick" @confirm-pose="confirmLivePose" @live-destination="navigateSection($event)">
+            <template #live-manual>
+              <LiveDeviceActions :route-name="liveRoute?.name" :has-route="Boolean(liveRoute)" :switching="mapSwitching"
+                @navigation="focusControlTab('navigation')" @charge="openChargeConfirmation" />
+            </template>
             <template #current-map>
               <CurrentMapPicker ref="currentMapPicker" :catalog="mapCatalog" :catalog-error="catalogError" :catalog-read-at="catalogReadAt" :refresh-catalog="refreshMapCatalog" :odometry="mapScenePose"
                 :last-patrol="lastPatrol" @patrol-change="lastPatrol = $event" @switching-change="mapSwitching = $event" />
@@ -857,7 +970,8 @@ function setLayer(id, checked) {
               <button class="button" type="button" :disabled="!route || !replayReady || replayLocked" @click="restartRoutePlayback"><RotateCcw :size="14" />重置位姿</button>
               <button v-if="replayPhase === 'error' && !replayScene" class="button" type="button" @click="retryReplay">重试加载地图</button>
             </div>
-            <p v-if="!route" class="replay-status" role="status">选择巡检路线后可播放。</p>
+            <p v-if="emergency" class="replay-status" role="status">请先解除模拟急停，再手动播放。</p>
+            <p v-else-if="!route" class="replay-status" role="status">选择巡检路线后可播放。</p>
           </section>
           <PersonEventsPanel v-if="canReplay || route" :events="replayPeople" />
           <RobotConnectionCard :connected="connected" :robot="robot" :robots="robots" @robot-change="selectRobot" @toggle="handleConnection" />
@@ -885,21 +999,33 @@ function setLayer(id, checked) {
             :aria-pressed="activeSection === tab.id" @click="activeSection !== tab.id && navigateSection(tab.id)">{{ tab.label }}</button>
         </nav>
         <nav v-if="currentLegacyLinks" class="legacy-tools" aria-label="原 M20 功能">
-          <a v-for="link in currentLegacyLinks" :key="link.path" class="button" :href="`/legacy-open${link.path}`"
-            target="_blank" rel="noopener noreferrer">{{ link.label }}<ExternalLink :size="13" /></a>
+          <template v-for="link in currentLegacyLinks" :key="link.path">
+            <a v-if="legacyAvailable(link.path)" class="button" :href="`/legacy-open${link.path}`"
+              target="_blank" rel="noopener noreferrer">{{ link.label }}<ExternalLink :size="13" /></a>
+            <span v-else class="legacy-unavailable">{{ link.label }} · 外部页面尚未验证</span>
+          </template>
         </nav>
       </div>
 
-      <InspectionTasks v-if="tasksOpened" v-show="tasksVisible" :active="tasksVisible" :real="realTasks"
+      <InspectionTasks ref="taskList" v-if="tasksOpened" v-show="tasksVisible" :active="tasksVisible" :real="realTasks"
+        :catalog-read-at="catalogReadAt" :refresh-catalog="() => refreshMapCatalog(true)"
         :task-store="inspectionTaskStore" :robots="robots" :maps="taskMaps" :appearance="appearance"
         :cloud-style="cloudStyle" :catalog-status="catalogStatus" :route-id="taskRouteId" :map-catalog="mapCatalog" :map-catalog-error="catalogError"
-        :emergency="emergency" @open-route="openTaskRoute" @close-route="closeTaskRoute"
+        :emergency="emergency" :connected="connected" @emergency="handleEmergency"
+        @open-route="openTaskRoute" @close-route="closeTaskRoute"
+        @open-schedule="navigateSection('m20-tasks', { panel: 'schedule' })"
+        @open-advanced="navigateSection('m20-tasks', { panel: 'routes' })"
         @open-run="id=>navigateSection('m20-tasks',{editorId:id})" />
       <AppearanceSettings v-if="activeSection === 'settings'" v-model="appearancePreference" v-model:cloud-style="cloudStyle"
-        :appearance="appearance" />
+        :appearance-notice="appearanceNotice" :cloud-notice="cloudNotice"
+        :appearance="appearance" :business-theme="theme" :theme-notice="themeNotice" @update:business-theme="selectTheme" />
 
-      <KeepAlive><M20Console v-if="m20Section" :section="m20Section" :route-id="taskRouteId" :focus-dock="focusDock"
-        :map-catalog="mapCatalog" :map-catalog-error="catalogError" @navigate="navigateSection('m20')" /></KeepAlive>
+      <KeepAlive><M20Console ref="m20ConsoleRef" v-if="m20Section" :section="m20Section" :route-id="taskRouteId" :focus-dock="locationState.focusDock"
+        :restore-page="restorePage" :record-entry="position" @access-lost="forgetRecordPage"
+        :from="locationState.from" :to="locationState.to" :metric="locationState.metric" :href="locationState.href" @range-applied="applyDashboardRange"
+        :requested-mode="locationState.mode" :panel="locationState.panel" :conflict="locationState.conflict" :theme="theme"
+        :catalog-read-at="catalogReadAt" :refresh-catalog="() => refreshMapCatalog(true)"
+        :map-catalog="mapCatalog" :map-catalog-error="catalogError" @navigate="navigateSection" /></KeepAlive>
     </main>
   </div>
 </template>

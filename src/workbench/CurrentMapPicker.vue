@@ -1,18 +1,20 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, useId, watch } from 'vue'
-import { createConsoleStore } from '../m20-console/store'
+import { computed, inject, nextTick, onBeforeUnmount, reactive, ref, useId, watch } from 'vue'
+import { consoleKey } from '../m20-console/store'
 import { request } from '../m20-console/api'
+import { scheduleReadBlock } from '../m20-console/capabilities'
 import type { RelocationPose } from '../m20-console/mapPose'
 import type { MapMetadata } from '../m20-console/types'
 import type { WorkbenchMapCatalog } from './useWorkbenchMapCatalog'
 import { routesForMap } from '../m20-console/routeMaps'
 import { useWorkbenchPatrol, type PatrolSnapshot } from './useWorkbenchPatrol'
 import type { WorkbenchOdometry } from './useWorkbenchOdometry'
-import { mapSwitchRequest, mapSwitchSending, rememberMapSwitch } from './workbenchMapSwitch'
+import { applyMapSwitch, mapSwitchRequest, mapSwitchSending, rememberMapSwitch } from './workbenchMapSwitch'
 
-const props = defineProps<{ catalog: WorkbenchMapCatalog | null; catalogError: string; catalogReadAt: number; refreshCatalog: () => Promise<void>; lastPatrol: PatrolSnapshot | null; odometry: WorkbenchOdometry | null }>()
+const props = defineProps<{ catalog: WorkbenchMapCatalog | null; catalogError: string; catalogReadAt: number; refreshCatalog: (force?: boolean) => Promise<void>; lastPatrol: PatrolSnapshot | null; odometry: WorkbenchOdometry | null }>()
 const emit = defineEmits<{ 'switching-change': [switching: boolean]; 'patrol-change': [snapshot: PatrolSnapshot | null] }>()
-const store = createConsoleStore({mapControlsOnly: true})
+const store = inject(consoleKey)!
+let disposed = false
 const target = computed(() => mapSwitchRequest.value?.id ?? '')
 const statusId = useId()
 const completed = ref('')
@@ -21,7 +23,7 @@ const status = store.directOperation
 const restoredTarget = store.trackedMapSwitch()
 if (restoredTarget && restoredTarget !== target.value) {
   rememberMapSwitch({ id: restoredTarget, requestedAt: Date.now() })
-} else if (!restoredTarget && !mapSwitchSending.value && target.value) rememberMapSwitch(null)
+}
 const switchTimedOut = ref(false)
 const recoveryError = ref('')
 watch(mapSwitchRequest, (item, _, onCleanup) => {
@@ -63,7 +65,8 @@ const switchNotice = computed(() => {
 function verifiedActiveMap() {
   const item = mapSwitchRequest.value
   if (!item || mapSwitchSending.value || props.catalogError || !available.value.includes(activeId.value)
-    || !store.canResolveMapSwitch(item.id) || store.mapSession.data?.mapping !== false || store.schedule.data?.enabled !== false) return ''
+    || !store.canResolveMapSwitch(item.id) || store.mapSession.data?.mapping !== false
+    || scheduleReadBlock(store.schedule) || store.schedule.data?.enabled !== false) return ''
   const checkedAfter = item.verificationAt ?? item.requestedAt
   const now = Date.now()
   const isRecent = (time: number) => time >= checkedAfter && now - time < 15000
@@ -93,15 +96,24 @@ const mappingControls = computed(() => ({ name: mappingName.value, pending: mapp
   applyName: savedName.value,
   applyBlock: savedName.value ? store.mapOperationBlock('SWITCH', savedName.value) : '',
   message: completed.value || mappingMessage.value,
-  error: recoveryError.value || mappingError.value || (relocating.value ? '' : status.error),
-  uncertain: target.value ? canReviewSwitch.value : status.uncertain,
-  canRelease: target.value ? canReviewSwitch.value && !refreshingMapStatus.value : store.canReleaseDirect(),
-  releaseLabel: target.value ? '核对并使用当前地图' : '已核对，解除等待' }))
+  error: recoveryError.value || mappingError.value,
+  uncertain: canReviewSwitch.value,
+  canRelease: canReviewSwitch.value && !refreshingMapStatus.value,
+  releaseLabel: '核对并使用当前地图' }))
 const mapRoutes = computed(() => store.routes.stale || store.routeMaps.stale ? []
   : routesForMap(store.routes.data, store.routeMaps.data, activeId.value))
-const routeStatus = computed(() => store.routes.error || store.routeMaps.error || (store.routes.loading || store.routeMaps.loading ? '正在读取路线…' : ''))
+const routeStatus = computed(() => {
+  if (store.routes.error || store.routeMaps.error) return store.routes.error || store.routeMaps.error
+  if (store.routes.loading || store.routeMaps.loading) return '正在读取路线…'
+  if (store.routeMaps.data?.some(binding => binding.mapKey === activeId.value
+    && store.routes.data?.some(route => route.id === binding.routeId && route.version !== binding.routeVersion))) {
+    return '有路线所属地图待同步，请在巡检任务中核对'
+  }
+  return ''
+})
 const patrol = reactive(useWorkbenchPatrol(store, {
-  activeId, routes: mapRoutes, blocked: () => Boolean(props.catalogError || target.value), refresh: props.refreshCatalog,
+  activeId, routes: mapRoutes, blocked: () => Boolean(props.catalogError || target.value || !props.catalogReadAt || Date.now() - props.catalogReadAt > 15000),
+  refresh: () => props.refreshCatalog(true),
 }, props.lastPatrol))
 watch(() => patrol.snapshot, value => emit('patrol-change', value))
 async function relocate(pose: RelocationPose, map: MapMetadata) {
@@ -123,14 +135,14 @@ const guard = computed(() => {
   return candidate ? store.mapOperationBlock('SWITCH', candidate) : '等待 GOS 同步可切换的地图'
 })
 
-onMounted(store.start)
 onBeforeUnmount(() => {
-  store.stop()
+  disposed = true
+  store.invalidateOperations()
   emit('switching-change', false)
 })
 
 watch(confirmedMap, id => {
-  if (id && id === target.value && mapSwitchRequest.value?.accepted) finishMapSwitch(id)
+  if (!disposed && id && id === target.value && mapSwitchRequest.value?.accepted) finishMapSwitch(id)
 })
 watch(() => Boolean(target.value), switching => emit('switching-change', switching), { immediate: true, flush: 'sync' })
 
@@ -148,20 +160,12 @@ async function applyMap(id: string, reapply = false) {
   completed.value = ''
   recoveryError.value = ''
   relocating.value = false
-  const item = { id, requestedAt: Date.now(), activatingSavedMap: reapply }
-  if (!rememberMapSwitch(item, true)) {
-    recoveryError.value = '无法保存切图记录，已阻止下发'
-    return
-  }
-  mapSwitchSending.value = true
   try {
-    const accepted = await store.mapOperation('SWITCH', id, undefined, true)
-    if (accepted || status.uncertain) rememberMapSwitch({ ...item, accepted: accepted === true, verificationAt: Date.now() })
-    else rememberMapSwitch(null)
-  } finally {
-    mapSwitchSending.value = false
+    await applyMapSwitch(store, id, reapply)
+    if (!disposed && target.value) await refreshMapStatus()
+  } catch (error) {
+    recoveryError.value = error instanceof Error ? error.message : String(error)
   }
-  if (target.value) await refreshMapStatus()
 }
 
 function finishMapSwitch(id: string) {
@@ -188,19 +192,28 @@ async function startMapping(name: string) {
     return false
   }
   if (!window.confirm(`开始采集地图「${name}」？`)) return false
+  const current = store.beginOperation()
+  const initialMap = activeId.value
   mappingOperation.value = 'START'
   mappingMessage.value = ''
   relocating.value = false
   try {
     const ready = await request<{ ready: boolean }>('/api/workbench/mapping-ready')
+    if (disposed || !current()) return false
     if (ready?.ready !== true) throw new Error('106 的命名建图权限未就绪')
+    await Promise.all([store.refreshFresh(), props.refreshCatalog(true)])
+    if (disposed || !current()) return false
+    await nextTick()
+    if (disposed || !current()) return false
+    if (!props.catalog || props.catalogError || initialMap !== activeId.value || store.maps.stale
+      || available.value.includes(name) || gosMaps.value.has(name)) throw new Error('地图目录已变化或不可用，请重新确认建图')
     if (store.mapOperationBlock('START') || target.value) throw new Error('机器人控制状态已变化，请重新核对后开始建图')
     rememberMapping({ name, existing: [...new Set([...available.value, ...gosMaps.value])] })
     const accepted = await store.mapOperation('START', undefined, name)
     if (!accepted && !status.uncertain) rememberMapping(null)
     return accepted === true
   } catch (error) {
-    mappingError.value = error instanceof Error ? error.message : String(error)
+    if (!disposed && current()) mappingError.value = error instanceof Error ? error.message : String(error)
     return false
   } finally { mappingOperation.value = null }
 }
@@ -213,7 +226,7 @@ async function stopMapping() {
   relocating.value = false
   try {
     const accepted = await store.mapOperation('SAVE')
-    await props.refreshCatalog()
+    if (!disposed) await props.refreshCatalog(true)
     if (accepted) mappingMessage.value = mappingName.value
       ? '采集已保存。设备生成的地图同步后可以激活。'
       : '采集已保存。请在「当前地图」中选择要激活的地图。'
@@ -226,14 +239,11 @@ async function applySavedMap() {
 
 async function release() {
   const item = mapSwitchRequest.value
-  if (!item) {
-    store.releaseDirect(window.confirm('已在设备侧核对上次操作和当前活动地图？'))
-    return
-  }
-  if (!canReviewSwitch.value || refreshingMapStatus.value) return
+  if (!item || !canReviewSwitch.value || refreshingMapStatus.value) return
   recoveryError.value = ''
+  const current = store.beginOperation()
   await refreshMapStatus()
-  if (mapSwitchRequest.value !== item) return
+  if (disposed || !current() || mapSwitchRequest.value !== item) return
   const id = confirmedMap.value
   if (!id) {
     recoveryError.value = '请等待 106 和 GOS 报告同一张活动地图，并确认设备无活动任务、建图或周期巡检。'
@@ -247,7 +257,7 @@ async function release() {
 async function refreshMapStatus() {
   if (refreshingMapStatus.value) return
   refreshingMapStatus.value = true
-  try { await Promise.all([store.refresh(), props.refreshCatalog()]); await nextTick() }
+  try { await Promise.all([store.refreshFresh(), props.refreshCatalog(true)]); await nextTick() }
   finally { refreshingMapStatus.value = false }
 }
 </script>
@@ -265,10 +275,8 @@ async function refreshMapStatus() {
     </label>
     <p v-if="guard || completed" :id="statusId" role="status">{{ guard || completed }}</p>
     <p v-if="recoveryError" role="alert">{{ recoveryError }}</p>
-    <p v-if="status.error && !relocating" role="alert">{{ status.error }}</p>
     <button v-if="guard && !status.pending" class="button" type="button" :disabled="refreshingMapStatus" @click="refreshMapStatus">{{ refreshingMapStatus ? '正在刷新地图状态…' : '刷新地图状态' }}</button>
     <button v-if="canReviewSwitch" class="button" type="button" :disabled="refreshingMapStatus" @click="release">核对并使用当前地图</button>
-    <button v-else-if="!target && status.uncertain" class="button" type="button" :disabled="!store.canReleaseDirect()" @click="release">已核对，解除等待</button>
   </section>
 </template>
 

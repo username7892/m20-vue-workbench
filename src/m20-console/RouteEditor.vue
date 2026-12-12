@@ -3,15 +3,14 @@ import { computed,inject } from 'vue'
 import { consoleKey } from './store'
 import { routeEditorKey } from './routeEditor'
 import { estimateStairZ,pointDefaults,pointKind,routeIssues,setPointKind,taskDefaults,transitCandidates } from './routeModel'
-import { request } from './api'
-import type { Route } from './types'
+import { matchesRouteBinding } from './routeMaps'
 const emit=defineEmits<{pick:[];saved:[string]}>()
 const store=inject(consoleKey)!,editor=inject(routeEditorKey)!,state=editor.state
 const point=computed(()=>state.draft?.points[state.selected])
 const locked=computed(()=>!!store.configurationBlock()||state.binding)
 const { catalog, hasMap } = editor
 const props = defineProps<{ mapCatalogError?: string }>()
-const savedMap=computed(()=>store.routeMaps.data?.find(binding=>binding.routeId===state.draft?.id)?.mapKey??'')
+const bindingCurrent=computed(()=>!store.routeMaps.stale && matchesRouteBinding(state.draft,store.routeMaps.data,state.mapKey))
 const issues=computed(()=>state.draft?routeIssues(state.draft):[])
 function choose(id:string){const route=store.routes.data?.find(route=>route.id===id);if(!route)return;if(state.dirty&&!window.confirm('放弃当前未保存的路线草稿？'))return;editor.load(route)}
 function create(){if(state.dirty&&!window.confirm('放弃未保存草稿并新建路线？'))return;editor.create()}
@@ -26,7 +25,25 @@ async function saveMap(){if(await editor.bindMap()&&state.draft)emit('saved',sta
 async function save(){const value=await editor.save();if(value)emit('saved',value.id)}
 async function removeRoute(){if(!state.draft||locked.value||!window.confirm('删除已保存路线“'+state.draft.name+'”？'))return;await editor.deleteRoute()}
 function convertTransit(){if(!state.draft||locked.value)return;const points=transitCandidates(state.draft);if(!points.length||!window.confirm('将 '+points.map(i=>'P'+(i+1)).join('、')+' 设为过渡点？只修改草稿，末点、已有任务及等待点保留。'))return;for(const i of points)setPointKind(state.draft.points[i]!,'TRANSIT');editor.changed()}
-async function reread(){if(store.configuration.scope!=='routes'){state.error='请在顶部读取对应操作的服务器状态，不会用路线读取解除其他操作';return}try{const values=await request<Route[]>('/api/routes');if(!Array.isArray(values))throw new Error('路线读取无效');store.routes.accept(values);const saved=values.find(route=>route.id===state.draft?.id);if(!window.confirm('已重新读取服务器。确认核对服务器版本并放弃当前未保存草稿？原请求不视为成功。'))return;if(saved)editor.load(saved);store.confirmConfigurationRead(true,'routes')}catch(error){state.error=error instanceof Error?error.message:String(error)}}
+async function reread() {
+  if (store.configuration.scope !== 'routes') {
+    state.error = '请在顶部核对对应操作'
+    return
+  }
+  const current = store.beginOperation()
+  try {
+    await store.refreshFresh()
+    if (!current()) return
+    if (store.routes.stale || store.routeMaps.stale || !Array.isArray(store.routes.data) || !Array.isArray(store.routeMaps.data)) {
+      throw new Error('未能读取路线和所属地图，请稍后重试')
+    }
+    const saved = store.routes.data.find(route => route.id === state.draft?.id)
+    if (saved && window.confirm(`已读回「${saved.name}」V${saved.version}，放弃草稿并载入此版本？请在顶部单独核对未决操作。`)) editor.load(saved)
+    else state.message = '已重新读取服务器版本，请在顶部核对未决操作'
+  } catch (error) {
+    state.error = error instanceof Error ? error.message : String(error)
+  }
+}
 </script>
 <template>
   <section class="route-editor" aria-label="路线编辑器">
@@ -41,8 +58,9 @@ async function reread(){if(store.configuration.scope!=='routes'){state.error='�
         <option v-for="key in catalog?.maps" :key="key" :value="key">{{ key }}{{ key===catalog?.activeId?'（当前地图）':'' }}</option>
       </select></label>
       <p v-if="!catalog||!catalog.maps.length" class="muted">{{ props.mapCatalogError || (catalog ? '106 上暂无可用地图' : '正在读取 106 的地图目录…') }}</p>
+      <p v-if="!state.isNew && !bindingCurrent" class="hint warning">所属地图待同步。请先核对已保存的 V{{ state.draft.version }}，再单独保存所属地图。</p>
       <div class="button-row">
-        <button v-if="!state.isNew" type="button" :disabled="locked||!hasMap||state.mapKey===savedMap" @click="saveMap">保存所属地图</button>
+        <button v-if="!state.isNew" type="button" :disabled="locked||!hasMap||bindingCurrent" @click="saveMap">保存所属地图</button>
       </div>
       <fieldset :disabled="locked" class="editor-fieldset" @input="editor.changed">
         <label class="field">路线名称<input v-model="state.draft.name" data-testid="editor-name" maxlength="120"></label>

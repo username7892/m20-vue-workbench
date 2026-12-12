@@ -3,6 +3,8 @@ import { request } from '../m20-console/api'
 import { PatrolDockError, patrolDockText, readPatrolDock, samePatrolDock } from '../m20-console/patrolDock'
 import { createPoller } from '../m20-console/polling'
 import { isAutonomousRoute } from '../m20-console/routeModel'
+import { scheduleReadBlock, verified } from '../m20-console/capabilities'
+import { matchesRouteBinding } from '../m20-console/routeMaps'
 import { scheduleMotionBlock } from '../m20-console/patrolSchedule'
 import type { createConsoleStore } from '../m20-console/store'
 import type { Route, Task, TaskAction } from '../m20-console/types'
@@ -21,10 +23,7 @@ export function useWorkbenchPatrol(
 ) {
   const snapshot = shallowRef<PatrolSnapshot | null>(previous)
   const checking = ref(false)
-  const checkingLaunch = ref(false)
   const acting = ref<TaskAction | null>(null)
-  const idleLaunchKey = ref('')
-  const launchReviewMessage = ref('')
   const error = ref('')
   const actionError = ref('')
   const preflightRouteId = ref('')
@@ -34,12 +33,12 @@ export function useWorkbenchPatrol(
     return task && !terminal.has(task.status) ? task : null
   })
   const pending = computed(() => store.pendingLaunch)
-  const busy = computed(() => checking.value || checkingLaunch.value || acting.value !== null || store.busy)
-  const canCheckPending = computed(() => Boolean(pending.value && !busy.value && store.canCheckLaunch(pending.value.key)))
-  const canDismissPending = computed(() => canCheckPending.value && pending.value?.key === idleLaunchKey.value
-    && fresh(store.task) && store.task.data === null)
+  const busy = computed(() => checking.value || acting.value !== null || store.busy)
   const feedback = computed(() => actionError.value || error.value || store.operationError)
   const dockNeedsReadback = computed(() => store.configuration.uncertain && store.configuration.scope.startsWith('dock:'))
+
+  const needsReview = computed(() => Boolean(store.directOperation.uncertain || store.configuration.uncertain
+    || store.settingsOperation.uncertain || scheduleMotionBlock(store.schedule.data) || scheduleReadBlock(store.schedule)))
 
   function clearStartFeedback() {
     error.value = ''
@@ -68,38 +67,38 @@ export function useWorkbenchPatrol(
       .catch(() => { /* The next successful status poll can retry the read. */ })
   })
 
-  function controlIssue(routeId: string, retry = false, duringCheck = false) {
-    if (checkingLaunch.value) return issue('正在核对上次启动请求')
+  function controlIssue(routeId: string, duringCheck = false) {
     if (checking.value && !duringCheck) return issue('正在核对巡检状态')
     const robot = store.robot.data
-    const scheduleBlock = scheduleMotionBlock(store.schedule.data)
-    if (!retry) {
-      const reason = store.directBlock()
-      if (reason) {
-        if (store.busy || store.directOperation.pending || pending.value || store.settingsOperation.pending) return issue(reason)
-        if (store.mapSession.data?.mapping && !store.directOperation.uncertain && !store.configuration.uncertain && !scheduleBlock) return issue(reason, 'mapping')
-        if (store.directOperation.uncertain || store.configuration.uncertain || store.settingsOperation.uncertain
-          || scheduleBlock) return issue(reason, 'details')
-        return issue(reason, 'refresh')
-      }
-    } else if (store.busy || store.directOperation.pending || store.directOperation.uncertain || store.configuration.uncertain
-      || store.settingsOperation.pending || store.settingsOperation.uncertain || scheduleBlock || store.mapSession.data?.mapping) return issue('控制状态暂不可用')
+    const scheduleError = scheduleReadBlock(store.schedule)
+    const reason = store.directBlock()
+    if (reason) {
+      if (store.busy || store.directOperation.pending || pending.value || store.settingsOperation.pending) return issue(reason)
+      if (store.mapSession.data?.mapping && !store.directOperation.uncertain && !store.configuration.uncertain
+        && !scheduleMotionBlock(store.schedule.data)) return issue(reason, 'mapping')
+      if (needsReview.value && (store.directOperation.uncertain || store.configuration.uncertain
+        || store.settingsOperation.uncertain || store.health.data?.status === 'UP')) return issue(reason, 'details')
+      return issue(reason, 'refresh')
+    }
+    if (scheduleError) return issue(scheduleError, 'details')
     if (!fresh(store.health) || !fresh(store.robot) || !fresh(store.task) || !store.health.data?.controlEnabled || !robot?.reachable || robot.stale) return issue('正在确认机器人和任务状态', 'refresh')
     if (robot.hardwareEmergencyStop !== 0) return issue('请先核对实机急停状态')
     if (!robot.localizationReady) return issue('实机定位未就绪，请在当前地图上确认位姿', 'relocate')
     if (!robot.navigationReady) return issue('实机导航未就绪，请等待导航服务恢复', 'refresh')
-    if (robot.chargeState !== 0 && robot.chargeState !== 2) return issue('充电状态未就绪，请等待进退桩结束或现场核对', 'refresh')
+    if (robot.chargeState !== 0) return issue('充电状态未就绪，请等待进退桩结束或现场核对', 'refresh')
+    if (store.mapSession.data?.mapping !== false) return issue('请先核对建图状态', 'mapping')
     if (maps.blocked() || !maps.activeId.value || ![store.maps, store.mapSession, store.schedule, store.routes, store.routeMaps].every(fresh)) return issue('等待地图和巡检配置同步', 'refresh')
     const activeMaps = store.maps.data?.filter(map => map.active) ?? []
     if (activeMaps.length !== 1 || activeMaps[0]!.id !== maps.activeId.value) return issue('等待 GOS 确认活动地图，请核对当前地图', 'refresh')
     if (!routeId) return maps.routes.value.length ? issue('请选择巡检路线') : issue('当前地图暂无巡检路线', 'routes')
     const route = maps.routes.value.find(item => item.id === routeId)
     if (!route?.points.length) return issue('当前地图上没有可执行的所选路线', 'routes')
+    if (!matchesRouteBinding(route, store.routeMaps.data, maps.activeId.value)) return issue('所属地图待同步，请核对路线版本', 'routes')
+    if (!verified.charge && route.points.some(point => point.pointTask?.action === 'CHARGE')) {
+      return issue('当前后端未验证回桩充电，请选择不含回充点的路线', 'routes')
+    }
     if (route.points.some(point => point.pointInfo === 3)) return issue('请在路线编辑中转换旧充电终点后启动', 'routes')
     if (route.points.some(point => point.pointTask?.approachSpeed != null && point.pointTask.approachSpeed !== 1)) return issue('请在路线编辑中将人员接近速度设为低速或继承', 'routes')
-    if (robot.chargeState === 2 && route.points.length === 1 && route.points[0]?.pointTask?.action === 'CHARGE') {
-      return issue('机器狗正在充电，当前路线只有回充点。请补充巡检点位', 'routes')
-    }
     return null
   }
 
@@ -190,11 +189,20 @@ export function useWorkbenchPatrol(
     if (action === 'pause' && task.status !== 'RUNNING') return '任务运行后才可暂停'
     if (action === 'resume') {
       if (task.status !== 'PAUSED') return '任务暂停后才可继续'
+      if (store.pendingLaunch) return '上次启动请求待核对'
       if (store.configuration.uncertain || store.settingsOperation.pending || store.settingsOperation.uncertain) return '上次设置结果待核对'
-      const scheduleBlock = scheduleMotionBlock(store.schedule.data)
+      const scheduleBlock = scheduleReadBlock(store.schedule) || scheduleMotionBlock(store.schedule.data)
       if (scheduleBlock) return scheduleBlock
       if (!fresh(store.mapSession) || !fresh(store.schedule) || store.mapSession.data?.mapping !== false) return '请确认建图已停止、巡检状态已同步'
-      if (robot.hardwareEmergencyStop !== 0 || !robot.localizationReady || !robot.navigationReady) return '请核对急停状态，等待定位和导航就绪'
+      if (!fresh(store.maps) || !fresh(store.routes) || !fresh(store.routeMaps) || maps.blocked()) return '地图或路线状态待确认，请刷新巡检状态'
+      const gosMaps = store.maps.data?.filter(map => map.active)
+      if (!maps.activeId.value || gosMaps?.length !== 1 || gosMaps[0]?.id !== maps.activeId.value
+        || !matchesRouteBinding(task.route, store.routeMaps.data, maps.activeId.value)
+        || !maps.routes.value.some(route => route.id === task.route?.id && route.version === task.route?.version)) {
+        return '当前任务的地图或路线版本已变化，请核对后再继续'
+      }
+      if (!verified.charge && task.route?.points?.some(point => point.pointTask?.action === 'CHARGE')) return '当前后端未验证回桩充电'
+      if (robot.hardwareEmergencyStop !== 0 || robot.chargeState !== 0 || !robot.localizationReady || !robot.navigationReady) return '请核对急停与充电状态，等待定位和导航就绪'
     }
     return ''
   }
@@ -204,14 +212,27 @@ export function useWorkbenchPatrol(
     if (!task || actionBlock(action)) return
     const caution = action === 'resume' ? '\n继续任务会恢复运动。请确认通道已清空、急停可用且操作员在场。' : ''
     if (!window.confirm(`确认${actionLabels[action]}巡检「${task.route?.name || task.id}」？${caution}`)) return
+    const current = store.beginOperation()
+    const mapKey = maps.activeId.value
     acting.value = action
     clearStartFeedback()
     try {
-      if (action === 'resume') await store.refresh()
+      if (action === 'resume') {
+        await Promise.all([maps.refresh(), store.refreshFresh()])
+        if (!current()) return
+        await nextTick()
+        if (!current()) return
+        if (mapKey !== maps.activeId.value || task.route?.id !== active.value?.route?.id || task.route?.version !== active.value?.route?.version) {
+          actionError.value = '地图或路线已变化，请核对当前任务'
+          return
+        }
+      }
       if (active.value?.id !== task.id) { actionError.value = '活动任务已变化，请核对当前任务'; return }
       const reason = actionBlock(action, true)
       if (reason) { actionError.value = reason; return }
-      await store.act(task.id, action)
+      if (current()) await store.act(task.id, action)
+    } catch (reason) {
+      if (current()) actionError.value = reason instanceof Error ? reason.message : String(reason)
     } finally { acting.value = null }
   }
 
@@ -220,25 +241,32 @@ export function useWorkbenchPatrol(
     const route = maps.routes.value.find(item => item.id === routeId)!
     const mapKey = maps.activeId.value
     const autonomous = isAutonomousRoute(route)
+    const current = store.beginOperation()
+    const stillSelected = () => preflightRouteId.value === routeId && maps.activeId.value === mapKey
+      && maps.routes.value.find(item => item.id === routeId)?.version === route.version
+      && matchesRouteBinding(route, store.routeMaps.data, mapKey)
     checking.value = true
-    launchReviewMessage.value = ''
     clearStartFeedback()
     try {
       let dock = await readPatrolDock(route, mapKey)
+      if (!current()) return
+      if (!stillSelected() || controlIssue(routeId, true)) throw new Error('地图、路线或设备状态已变化，请重新确认')
       const motion = autonomous ? '按低速自主导航执行' : '按保存的点位参数执行，请核对直线、楼梯和避障设置'
       for (let attempt = 0; attempt < 2; attempt++) {
         const updated = attempt ? '充电位置记录已更新，请核对末点朝向。\n' : ''
         if (!window.confirm(`${updated}确认开始巡检「${route.name}」？\n当前地图 ${mapKey} · ${route.points.length} 个点位\n${motion}。${patrolDockText(dock)}\n请确认通道已清空、急停可用且操作员在场。`)) return
 
-        await Promise.all([maps.refresh(), store.refresh()])
-        const currentDock = await readPatrolDock(route, mapKey)
+        await Promise.all([maps.refresh(), store.refreshFresh()])
+        if (!current()) return
         await nextTick()
-        if (maps.activeId.value !== mapKey || maps.routes.value.find(item => item.id === routeId)?.version !== route.version) {
-          throw new Error('地图或巡检路线已更新，请重新选择后启动')
-        }
-        const blocked = controlIssue(routeId, false, true)
+        if (!current()) return
+        if (!stillSelected()) throw new Error('地图或巡检路线已更新，请重新选择后启动')
+        const currentDock = await readPatrolDock(route, mapKey)
+        if (!current()) return
+        if (!stillSelected()) throw new Error('地图或巡检路线已更新，请重新选择后启动')
+        const blocked = controlIssue(routeId, true)
         if (blocked) throw new Error(blocked.reason)
-        if (!samePatrolDock(dock, currentDock)) {
+        if (dock?.revision !== currentDock?.revision || !samePatrolDock(dock, currentDock)) {
           dock = currentDock
           continue
         }
@@ -248,79 +276,13 @@ export function useWorkbenchPatrol(
       }
       throw new Error('充电位置再次变化，请重新点击「开始巡检」核对末点朝向')
     } catch (reason) {
-      error.value = reason instanceof Error ? reason.message : String(reason)
+      if (current()) error.value = reason instanceof Error ? reason.message : String(reason)
     } finally {
       checking.value = false
     }
   }
 
-  const retryBlock = computed(() => {
-    const launch = pending.value
-    if (!launch || launch.mode !== 'PATROL' || !launch.mapKey || launch.mapKey !== maps.activeId.value) return '请到巡检控制核对上次任务'
-    if (!store.canCheckLaunch(launch.key)) return '上次启动仍在处理'
-    if (launch.routeVersion !== maps.routes.value.find(route => route.id === launch.routeId)?.version) return '路线已更新，请核对上次巡检'
-    if (active.value && active.value.route?.id !== launch.routeId) return '已有其他巡检任务'
-    return controlIssue(launch.routeId, true)?.reason ?? ''
-  })
-
-  async function retry() {
-    if (retryBlock.value || !window.confirm('使用原请求核对或重试上次巡检？请重新确认现场通道和急停条件。')) return
-    checking.value = true
-    idleLaunchKey.value = ''
-    launchReviewMessage.value = ''
-    try {
-      const launch = pending.value
-      await Promise.all([maps.refresh(), store.refresh()])
-      await nextTick()
-      if (!launch || launch.mapKey !== maps.activeId.value || launch.routeVersion !== maps.routes.value.find(route => route.id === launch.routeId)?.version
-        || controlIssue(launch.routeId, true, true)) {
-        error.value = '地图或巡检状态已更新，请重新核对上次巡检'
-        return
-      }
-      clearStartFeedback()
-      await store.retryLaunch()
-    } finally {
-      checking.value = false
-    }
-  }
-
-  async function reviewPendingLaunch() {
-    const launch = pending.value
-    if (!launch || !canCheckPending.value) return
-    checkingLaunch.value = true
-    idleLaunchKey.value = ''
-    launchReviewMessage.value = ''
-    try {
-      const task = await store.checkLaunch(launch.key)
-      if (!task) idleLaunchKey.value = launch.key
-      launchReviewMessage.value = task
-        ? `GOS 当前有任务「${task.route?.name || task.id}」，请先在巡检控制中核对。`
-        : 'GOS 当前没有活动任务。现场确认机器狗已停止后，可以放弃上次启动请求。'
-    } catch (reason) {
-      launchReviewMessage.value = reason instanceof Error ? reason.message : String(reason)
-    } finally { checkingLaunch.value = false }
-  }
-
-  async function dismissPendingLaunch() {
-    const launch = pending.value
-    if (!launch || !canDismissPending.value
-      || !window.confirm('现场确认机器狗已经停止？放弃上次启动请求会清除本页的等待记录。')) return
-    checkingLaunch.value = true
-    idleLaunchKey.value = ''
-    try {
-      if (await store.dismissLaunch(launch.key, true)) {
-        clearStartFeedback()
-        launchReviewMessage.value = '已放弃上次启动请求。可重新选择路线并开始巡检。'
-      } else {
-        launchReviewMessage.value = '任务状态已变化，请重新核对上次请求。'
-      }
-    } catch (reason) {
-      launchReviewMessage.value = reason instanceof Error ? reason.message : String(reason)
-    } finally { checkingLaunch.value = false }
-  }
-
-  return { snapshot, active, pending, busy, checking, feedback, clearStartFeedback, start, retry, retryBlock,
+  return { snapshot, active, pending, busy, checking, feedback, clearStartFeedback, start, needsReview,
     preflight, selectPreflightRoute, preflightRefreshing, refreshPreflight, taskForDisplay, taskStatus, acting, actionBlock, act,
-    checkingLaunch, canCheckPending, canDismissPending, launchReviewMessage, reviewPendingLaunch, dismissPendingLaunch,
     dockNeedsReadback }
 }

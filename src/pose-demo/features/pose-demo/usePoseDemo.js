@@ -261,6 +261,11 @@ export function usePoseDemo({ selectedMapId, selectedRoute, active = true, autoP
     standaloneId.value = id
   }
 
+  function pause() {
+    // A hidden workbench has playing=false even when playback would resume on return.
+    playRequested.value = false
+  }
+
   function togglePlayback() {
     if (!isReady.value) return
     if (travelled >= (playbackScene.value.end ?? Infinity)) restart()
@@ -336,6 +341,6 @@ export function usePoseDemo({ selectedMapId, selectedRoute, active = true, autoP
 
   return {
     maps, activeId, canReplay, assetsReady, catalogPhase, grid, cloud, pose, inspectionRoute, people, phase, error,
-    isReady, playing, selectMap, retry, togglePlayback, restart,
+    isReady, playing, selectMap, retry, togglePlayback, pause, restart,
   }
 }

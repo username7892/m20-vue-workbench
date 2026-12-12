@@ -1,11 +1,21 @@
 <script setup lang="ts">
-import { computed, inject, onMounted, ref, watch } from 'vue'
+import { computed, inject, onBeforeUnmount, ref, watch } from 'vue'
+import { verified, scheduleReadBlock } from './capabilities'
+import { matchesRouteBinding } from './routeMaps'
 import { request } from './api'
 import { scheduleMotionBlock } from './patrolSchedule'
 import { consoleKey } from './store'
 import type { PatrolSchedule } from './types'
 
-const props = defineProps<{ activeMapKey?: string }>()
+const props = defineProps<{
+  activeMapKey?: string | null
+  refreshCatalog: () => Promise<void>
+  catalogReadAt: number
+  conflict?: string
+}>()
+let disposed = false
+onBeforeUnmount(() => { disposed = true })
+
 const store=inject(consoleKey)!
 const routeId=ref(''),minutes=ref<string|number>('5'),siteConfirmed=ref(false),dirty=ref(false),pending=ref(false)
 const localError=ref(''),disableReadback=ref(false)
@@ -41,8 +51,10 @@ const currentMap=computed(()=>{
   const active=store.maps.data?.filter(map=>map.active)
   return !store.maps.stale&&active?.length===1&&active[0]?.id===props.activeMapKey ? active[0].id : ''
 })
-const routeMap=computed(()=>!store.routeMaps.stale ? store.routeMaps.data?.find(binding=>
-  binding.routeId===savedRoute.value?.id&&binding.routeVersion===savedRoute.value?.version)?.mapKey : undefined)
+const routeMap = computed(() => {
+  const key = store.routeMaps.data?.find(binding => binding.routeId === savedRoute.value?.id)?.mapKey
+  return !store.routeMaps.stale && matchesRouteBinding(savedRoute.value, store.routeMaps.data, key) ? key : undefined
+})
 const validMinutes=computed(()=>String(minutes.value).trim()!==''&&Number.isInteger(Number(minutes.value))&&Number(minutes.value)>=1&&Number(minutes.value)<=1440)
 const unsaved=computed(()=>!saved.value||routeId.value!==saved.value.routeId||Number(minutes.value)*60!==saved.value.intervalSeconds)
 watch(()=>store.schedule.data,()=>{
@@ -50,30 +62,54 @@ watch(()=>store.schedule.data,()=>{
 },{immediate:true})
 watch(()=>[saved.value?.routeId,saved.value?.routeVersion,savedRoute.value?.version,routeMap.value,currentMap.value].join('|'),()=>{siteConfirmed.value=false})
 function sharedBlock() {
-  if(pending.value)return '请求处理中，请等待结果'
+  if (disposed || store.stopState.pending) return '正在停止或页面已关闭'
+  if (props.conflict) return props.conflict
+  if (!verified.schedule) return '当前后端未验证周期计划，仅可查看'
+  const scheduleIssue = scheduleReadBlock(store.schedule)
+  if (scheduleIssue) return scheduleIssue
+  if (store.routeMaps.stale || !props.catalogReadAt || !currentMap.value ||
+    [store.routeMaps.updatedAt, store.maps.updatedAt, store.routes.updatedAt, props.catalogReadAt].some(t => Date.now() - t >= 15000)) {
+    return '请先核实地图目录、活动地图及路线绑定'
+  }
+  if (route.value && !matchesRouteBinding(route.value, store.routeMaps.data, currentMap.value)) return '路线所属地图或版本待同步'
+  if (!verified.charge && route.value?.points.some(p=>p.pointTask?.action==='CHARGE')) return '当前后端未验证末点回充'
   const reason=store.configurationBlock(true)
   if(reason)return reason
   if(store.schedule.loading||store.schedule.stale||store.schedule.error||!saved.value)return '周期计划服务未加载或状态已过期，请刷新核实'
   if(store.routes.loading||store.routes.stale||store.routes.error)return '已保存路线列表未就绪，请刷新'
   return ''
 }
-const saveBlock=computed(()=>sharedBlock()||scheduleMotionBlock(saved.value)||(!route.value?'请选择已保存路线':!validMinutes.value?'间隔须为 1–1440 的整数分钟':''))
-const enableBlock=computed(()=>{
+function saveReason() {
+  return sharedBlock() || scheduleMotionBlock(saved.value) ||
+    (!route.value ? '请选择已保存路线' : !validMinutes.value ? '间隔须为 1–1440 的整数分钟' : '')
+}
+function enableReason() {
   const reason=sharedBlock();if(reason)return reason
   if(store.configuration.uncertain||store.directOperation.uncertain||store.settingsOperation.uncertain)return '操作结果未知，请先核实'
   if(store.mapSession.loading||store.mapSession.stale||!store.mapSession.data)return '建图状态未知，请刷新核实'
   if(store.mapSession.data.mapping)return '正在建图或状态待核实，请先停止并保存'
+  if (store.task.data && !['SUCCEEDED', 'FAILED', 'CANCELED', 'CANCELLED'].includes(store.task.data.status)) return '请先结束当前活动任务'
   if(!store.health.data?.controlEnabled)return '机器人运动控制未启用'
   const scheduleBlock=scheduleMotionBlock(saved.value);if(scheduleBlock)return scheduleBlock
   if(!saved.value?.routeId||!savedRoute.value)return '请先保存有效路线配置'
+  if (savedRoute.value.version !== saved.value.routeVersion) return '路线已变化，请先重新保存计划'
+  if (!store.robot.data?.reachable || store.robot.stale || store.robot.data.stale || store.robot.data.hardwareEmergencyStop !== 0 ||
+      !store.robot.data.localizationReady || !store.robot.data.navigationReady || store.robot.data.chargeState !== 0 ||
+      [store.robot,store.mapSession].some(r => Date.now() - r.updatedAt >= 15000)) return '请核实设备、定位、急停及充电状态'
   if(unsaved.value)return '表单有未保存更改，请先保存或恢复已保存配置'
   if(!routeMap.value)return '请先在巡检任务中核对路线所属地图并保存'
   if(!currentMap.value)return '等待 GOS 与 106 确认同一张活动地图'
   if(routeMap.value!==currentMap.value)return `请先切换到路线所属地图「${routeMap.value}」并确认定位就绪`
   if(!siteConfirmed.value)return '请先确认现场长期巡检安全条件'
   return ''
-})
+}
+const saveBlock = computed(() => pending.value ? '请求处理中' : saveReason())
+const enableBlock = computed(() => pending.value ? '请求处理中' : enableReason())
+const disableBlock = computed(() => !verified.schedule || !!props.conflict || pending.value || !saved.value ||
+  !!scheduleReadBlock(store.schedule) || saved.value.state === 'STOPPING' || !saved.value.enabled)
+watch(() => store.stopState.pending, () => { siteConfirmed.value = false })
 const nextStep=computed(()=>{
+  if (!verified.schedule) return '当前后端未验证周期计划，暂不开放保存、启用及停用。'
   if(store.schedule.loading||store.schedule.stale||!saved.value)return '刷新读取真实计划状态；在确认前不要重复启用。'
   switch(saved.value.state){
     case 'UNCONFIGURED':return '选择已保存路线及间隔，保存后再确认启用。'
@@ -86,33 +122,47 @@ const nextStep=computed(()=>{
   }
 })
 async function write(kind:'save'|'enable') {
-  if(kind==='save'?saveBlock.value:enableBlock.value)return
+  if(pending.value || (kind==='save'?saveReason():enableReason()))return
   const chosen=routeId.value,seconds=Number(minutes.value)*60
   const fingerprint=JSON.stringify([saved.value,route.value?.version,savedRoute.value?.version,routeMap.value,currentMap.value])
   const text=kind==='save'?`确认保存周期计划？\n路线：${route.value?.name} v${route.value?.version}\n每轮成功后间隔 ${minutes.value} 分钟。保存后保持停用，必须重新确认启用。`
     :`确认启用并开始首轮？\n${savedRoute.value?.name} v${savedRoute.value?.version} · 地图 ${routeMap.value}\n此后机器人将在每轮成功结束后等待 ${saved.value!.intervalSeconds/60} 分钟，再周期运动；关闭网页不会停止后端计划。请确认现场长期安全条件及操作员知情。`
   if(!window.confirm(text))return
-  if((kind==='save'?saveBlock.value:enableBlock.value)||chosen!==routeId.value||seconds!==Number(minutes.value)*60||fingerprint!==JSON.stringify([saved.value,route.value?.version,savedRoute.value?.version,routeMap.value,currentMap.value]))return
+  const valid = store.beginOperation()
   pending.value=true;localError.value='';disableReadback.value=false
-  store.schedule.invalidate()
-  try{
+  try {
+    await Promise.all([store.refreshFresh(), props.refreshCatalog()])
+    if (disposed || !valid()) return
+    if ((kind==='save'?saveReason():enableReason()) || chosen!==routeId.value || seconds!==Number(minutes.value)*60 ||
+      fingerprint!==JSON.stringify([saved.value,route.value?.version,savedRoute.value?.version,routeMap.value,currentMap.value])) {
+      siteConfirmed.value = false
+      localError.value = '计划、路线、地图或设备状态已变化，请重新核对'
+      return
+    }
+    store.schedule.invalidate()
     const result=await store.writeConfiguration(async()=>{
       const value=parse(await request(kind==='save'?'/api/patrol/schedule':'/api/patrol/schedule/enable',{
         method:kind==='save'?'PUT':'POST',body:JSON.stringify(kind==='save'?{routeId:chosen,intervalSeconds:seconds}
           :{siteConfirmed:true,routeId:chosen,routeVersion:savedRoute.value?.version,mapKey:routeMap.value}),
       }))
-      if(kind==='save'&&(value.enabled||value.routeId!==chosen||value.intervalSeconds!==seconds)||kind==='enable'&&!value.enabled)
+      if(value.routeId!==chosen || value.routeVersion!==route.value?.version || value.intervalSeconds!==seconds || value.enabled!==(kind==='enable'))
         throw new Error('周期计划响应与请求不一致，结果未知，请核实')
       return value
-    },true)
+    },true,'schedule',{routeId:chosen,mapKey:currentMap.value,revision:route.value?.version})
     if(result.ok){dirty.value=false;store.schedule.invalidate();store.schedule.accept(result.value);siteConfirmed.value=false}
-  }finally{pending.value=false}
+  } catch (error) {
+    if (!disposed) localError.value = error instanceof Error ? error.message : '周期计划校验失败'
+  } finally {
+    pending.value = false
+    siteConfirmed.value = false
+  }
 }
 async function disable() {
   // This safety operation is independent of the configuration lock. Never clear
   // another operation's uncertainty merely because disabling later rounds worked.
-  if(pending.value||saved.value?.state==='STOPPING'||!window.confirm('确认停用周期巡检？还未发起的本轮会停止启动。已经发起的本轮请在当前任务中核对，需要停止时使用任务停止控制。'))return
-  if(pending.value)return
+  if(disableBlock.value||!window.confirm('确认停用周期巡检？还未发起的本轮会停止启动。已经发起的本轮请在当前任务中核对，需要停止时使用任务停止控制。'))return
+  if(disableBlock.value)return
+  store.invalidateOperations()
   pending.value=true;localError.value='';disableReadback.value=false
   store.schedule.invalidate()
   try{
@@ -140,12 +190,11 @@ const disableFeedback=computed(()=>{
 function refresh(){void store.refresh().catch(error=>{localError.value=error instanceof Error?error.message:'刷新失败'})}
 function restore(){dirty.value=false;if(saved.value){routeId.value=saved.value.routeId||'';minutes.value=String(saved.value.intervalSeconds?saved.value.intervalSeconds/60:5)}siteConfirmed.value=false}
 function formatTime(value:string|null){return value?new Date(value).toLocaleString('zh-CN',{hour12:false}):'暂无安排'}
-onMounted(refresh)
+
 </script>
 
 <template>
   <section class="schedule-panel" aria-label="周期巡检计划">
-    <h2>周期巡检</h2>
     <p class="schedule-help">每轮成功完成后等待指定间隔再启动，不重叠运行。计划由后端执行，不依赖网页保持打开。</p>
     <p v-if="store.schedule.loading||store.schedule.stale||!saved" class="schedule-warning" role="status">计划服务未加载或状态不可用，请刷新；不能据此认为计划已停用。</p>
     <template v-else>
@@ -163,10 +212,10 @@ onMounted(refresh)
       <p v-if="saveBlock" class="schedule-help">{{ saveBlock }}</p>
       <button v-if="unsaved&&saved?.routeId" type="button" :disabled="pending" @click="restore">恢复已保存配置</button>
     </form>
-    <label class="schedule-site"><input v-model="siteConfirmed" data-testid="schedule-site" type="checkbox" :disabled="pending">我已核实现场长期巡检条件、路线安全、后续周期运动及人员知情。</label>
+    <label class="schedule-site"><input v-model="siteConfirmed" data-testid="schedule-site" type="checkbox" :disabled="pending || !verified.schedule || !saved">我已核实现场长期巡检条件、路线安全、后续周期运动及人员知情。</label>
     <button data-testid="schedule-enable" :disabled="!!enableBlock" :title="enableBlock" @click="write('enable')">确认启用并开始首轮</button>
     <p v-if="enableBlock" class="schedule-help">{{ enableBlock }}</p>
-    <button data-testid="schedule-disable" class="schedule-disable" :disabled="pending||saved?.state==='STOPPING'" @click="disable">{{ saved?.state==='STOPPING'?'正在核对本轮':'请求停用周期巡检' }}</button>
+    <button data-testid="schedule-disable" class="schedule-disable" :disabled="disableBlock" @click="disable">{{ saved?.state==='STOPPING'?'正在核对本轮':'请求停用周期巡检' }}</button>
     <p class="schedule-help">已经发起的本轮仍可在当前任务中查看和停止。</p>
     <p v-if="pending" role="status">请求处理中，请勿重复提交…</p>
     <p v-if="localError||store.configuration.error" class="schedule-error" role="alert">{{ localError||store.configuration.error }}</p>

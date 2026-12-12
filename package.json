@@ -11,7 +11,8 @@
     "build": "vite build",
     "preview": "vite preview --host 127.0.0.1 --port 5178 --strictPort",
     "start": "node server/index.js",
-    "test": "node --test server/*.test.js"
+    "test": "node --test server/*.test.js tests/*.test.js",
+    "test:workbench": "node --test server/controlSession.test.js server/workbench*.test.js tests/*.test.js"
   },
   "dependencies": {
     "express": "5.2.1",

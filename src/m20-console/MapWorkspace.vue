@@ -1,22 +1,38 @@
 <script setup lang="ts">
-import { computed, inject, reactive, ref, shallowRef, useId, watch, onUnmounted } from 'vue'
+import { computed, inject, reactive, ref, shallowRef, useId, watch, onBeforeUnmount, onDeactivated, onUnmounted } from 'vue'
 import { consoleKey } from './store'
 import { clientToMap, mapSignature, pixelToWorld, poseFromDrag, validMap, fullViewport,zoomViewport,panViewport,type MapViewport,type MapPoint } from './mapPose'
 import { worldToPixel } from './polling'
-import { legacyHref } from './legacy'
+import { selectedReading, type GridState, type MapReading } from './mapReadings'
 import { routeEditorKey } from './routeEditor'
 import type { MapMetadata, Point } from './types'
 import { readMapGrid } from './readMapAssets'
 import { rasterCanvas } from '../workbench/map/rasterCanvas.js'
 
-const props=defineProps<{ routeMode: boolean }>()
+const props=defineProps<{
+  routeMode: boolean
+  now?: number
+  activeReading?: MapReading
+  selectedReading?: MapReading
+  getActiveReading?: () => MapReading
+  refreshReadings?: () => Promise<void>
+}>()
+const emit = defineEmits<{ gridState: [state: GridState] }>()
 const store=inject(consoleKey)!
 const routeEditor=inject(routeEditorKey,null)
 const routePicking=computed(()=>props.routeMode&&!!routeEditor?.state.adding)
 const canvas=ref<SVGSVGElement>()
-const imageReady=ref(false),imageError=ref(''),editing=ref(false),hint=ref('')
+const probe=ref<HTMLImageElement>()
+const layer=ref<SVGImageElement>()
+const probeReady=ref(false),layerReady=ref(false),imageError=ref('')
+const imageReady=computed(()=>!imageError.value&&probeReady.value&&(props.routeMode||layerReady.value))
+const imageRun=ref(0), editing=ref(false), hint=ref(''), checkingPose=ref(false), poseIssue=ref('')
+let mounted=true
+onBeforeUnmount(()=>{mounted=false})
+onDeactivated(()=>{mounted=false})
 const form=reactive({x:'',y:'',z:'0',yaw:''})
 const markerId=useId()
+const relocationReasonId=useId()
 const routeMapKey=computed(()=>props.routeMode && routeEditor?.hasMap.value ? routeEditor.state.mapKey : '')
 const routeMap=shallowRef<{ metadata: MapMetadata; url: string } | null>(null)
 const routeMapError=ref('')
@@ -46,48 +62,108 @@ watch(routeMapKey, async (key, _, onCleanup) => {
     if(!controller.signal.aborted)routeMapError.value=error instanceof Error?error.message:String(error)
   }
 },{immediate:true})
-const selected=computed(()=>props.routeMode ? null : store.maps.data?.find(map=>map.selected))
-const map=computed(()=>props.routeMode ? routeMap.value?.metadata??null : validMap(store.map.data)?store.map.data:null)
+const selectedId=computed(()=>props.routeMode ? '' : props.selectedReading?.id || '')
+// The selected row and metadata arrive separately. Only promote a pair after the
+// full poll ends. A manual readback can invalidate the list mid-poll.
+let listVersion=store.maps.version
+const settled=shallowRef<{signature:string; version:number}|null>(null)
+watch(()=>store.refreshing,refreshing=>{
+  if(props.routeMode)return
+  if(refreshing){listVersion=store.maps.version;return}
+  const {id}=selectedReading(store.maps)
+  settled.value=id&&listVersion===store.maps.version&&validMap(store.map.data)
+    ? {signature:mapSignature(store.map.data,id),version:listVersion} : null
+},{immediate:true,flush:'sync'})
+const metadataIssue=computed(()=>{
+  if(props.routeMode)return ''
+  const data=store.map
+  if(data.loading)return '正在读取栅格元数据…'
+  if(data.error)return '栅格元数据读取失败 · '+data.error
+  if(data.stale||data.data?.stale||!data.updatedAt||(props.now??Date.now())-data.updatedAt>=15000)return '栅格元数据已过期，请刷新核对'
+  return validMap(data.data)?'':'栅格元数据无效，请刷新核对'
+})
+const map=computed(()=>{
+  if(props.routeMode)return routeMap.value?.metadata??null
+  if(!selectedId.value||metadataIssue.value||settled.value?.version!==store.maps.version)return null
+  return settled.value.signature===mapSignature(store.map.data,selectedId.value)?store.map.data:null
+})
 const viewport=ref<MapViewport>(map.value?fullViewport(map.value):{x:0,y:0,width:1,height:1})
 const panMode=ref(false),gestureActive=ref(false)
 const canvasSize=ref({width:600,height:400})
 const markerUnit=computed(()=>Math.max(viewport.value.width/canvasSize.value.width,viewport.value.height/canvasSize.value.height))
 let resizeObserver:ResizeObserver|undefined
-function measure(){const box=canvas.value?.getBoundingClientRect();if(box&&box.width>0&&box.height>0)canvasSize.value={width:box.width,height:box.height}}
+function measure(){const box=canvas.value?.getBoundingClientRect?.();if(box&&box.width>0&&box.height>0)canvasSize.value={width:box.width,height:box.height}}
 watch(canvas,element=>{resizeObserver?.disconnect();measure();if(typeof ResizeObserver!=='undefined'&&element){resizeObserver=new ResizeObserver(measure);resizeObserver.observe(element)}},{flush:'post'})
 onUnmounted(()=>resizeObserver?.disconnect())
 const markDrag=ref<{index:number;target:Point;draft:unknown;id:number;signature:string;startX:number;startY:number;pixel:MapPoint|null}|null>(null)
 // 点位拖拽松手后浏览器补发的 click 会再次选中该点，用一次标志把它吞掉
 const swipedMark=ref(false)
 const viewBox=computed(()=>`${viewport.value.x} ${viewport.value.y} ${viewport.value.width} ${viewport.value.height}`)
-const signature=computed(()=>mapSignature(map.value,props.routeMode ? routeMapKey.value : selected.value?.id||''))
-const geometrySignature=computed(()=>JSON.stringify([props.routeMode ? routeMapKey.value : selected.value?.id,map.value?.width,map.value?.height,map.value?.resolution,map.value?.originX,map.value?.originY,map.value?.originYaw]))
-const imageUrl=computed(()=>props.routeMode ? routeMap.value?.url : `/api/map/image?t=${encodeURIComponent(signature.value)}`)
+const mapId=computed(()=>props.routeMode ? routeMapKey.value : selectedId.value)
+const signature=computed(()=>map.value?mapSignature(map.value,mapId.value):'')
+const geometrySignature=computed(()=>JSON.stringify([mapId.value,map.value?.width,map.value?.height,map.value?.resolution,map.value?.originX,map.value?.originY,map.value?.originYaw]))
+const imageUrl=computed(()=>props.routeMode ? routeMap.value?.url : `/api/map/image?t=${encodeURIComponent(signature.value)}&load=${imageRun.value}`)
+const grid=computed<GridState>(()=>{
+  const id=selectedId.value
+  const status=(phase:GridState['phase'],message:string)=>({
+    selectedId:id,displayedId:phase==='ready'?id:'',signature:signature.value,phase,message,
+  })
+  if(!id)return status(store.maps.loading?'loading':'unknown',props.selectedReading?.reason||'栅格预览待核对')
+  if(metadataIssue.value)return status(store.map.loading?'loading':'error',metadataIssue.value)
+  if(!map.value)return status('loading','正在核对栅格地图与元数据…')
+  if(imageError.value)return status('error',imageError.value)
+  if(!imageReady.value)return status('loading',`正在加载 ${id} 的栅格…`)
+  return status('ready','')
+})
+watch(grid,state=>{if(!props.routeMode)emit('gridState',state)},{immediate:true})
+const activeGrid=computed(()=>!!grid.value.displayedId&&grid.value.displayedId===props.activeReading?.id)
 const baseBlock=computed(()=>{
-  const reason=store.relocateBlock();if(reason)return reason
-  if(!imageReady.value)return imageError.value||'等待与元数据匹配的地图图像'
-  return ''
+  if(props.routeMode)return ''
+  if(grid.value.phase!=='ready')return grid.value.message
+  if(!props.activeReading?.id)return props.activeReading?.reason||'机器人活动地图待核对'
+  if(!activeGrid.value)return `重定位仅适用于机器人当前活动地图 ${props.activeReading.id}。`
+  if(checkingPose.value)return '正在核对地图和位姿…'
+  return store.relocateBlock()
 })
 const pose=computed(()=>{
-  if(!selected.value||[form.x,form.y,form.z,form.yaw].some(value=>value.trim()===''))return null
+  if(!activeGrid.value||[form.x,form.y,form.z,form.yaw].some(value=>value.trim()===''))return null
   const values=[form.x,form.y,form.z,form.yaw].map(Number)
   if(!values.every(Number.isFinite)||Math.abs(values[3]!)>180)return null
-  return {mapId:selected.value.id,mapKey:signature.value,x:values[0]!,y:values[1]!,z:values[2]!,yaw:values[3]!*Math.PI/180}
+  return {mapId:selectedId.value,mapKey:signature.value,x:values[0]!,y:values[1]!,z:values[2]!,yaw:values[3]!*Math.PI/180}
 })
 const submitBlock=computed(()=>baseBlock.value||(!editing.value?'请先进入重定位模式':!pose.value?'请拖动设置朝向，或填写完整有效位姿':store.relocateBlock(pose.value)))
 let drag:{start:MapPoint;clientX:number;clientY:number;id:number;signature:string}|null=null
 let gesture:{kind:'pan'|'add';clientX:number;clientY:number;id:number;signature:string;view:MapViewport}|null=null
 function reset() {drag=null;gesture=null;markDrag.value=null;gestureActive.value=false;form.x='';form.y='';form.z='0';form.yaw='';hint.value=''}
-watch(signature,()=>{reset();imageReady.value=false;imageError.value=''}, {flush:'sync'})
+function reloadImage(){
+  imageRun.value++
+  probeReady.value=layerReady.value=false
+  imageError.value=''
+}
+watch(signature,()=>{reset();reloadImage()}, {flush:'sync'})
+watch(activeGrid,valid=>{
+  if(!valid&&!props.routeMode&&editing.value){
+    editing.value=false
+    reset()
+    poseIssue.value='地图信息已变化，位姿草稿已清除，请核对后重新选点。'
+  }
+},{flush:'sync'})
 watch(geometrySignature,()=>{if(map.value)viewport.value=fullViewport(map.value)}, {flush:'sync'})
 watch(routePicking,value=>{if(value){editing.value=false;reset();panMode.value=false}})
 watch(()=>props.routeMode,()=>{editing.value=false;panMode.value=false;reset()})
-watch(()=>!props.routeMode&&(store.map.stale||store.maps.stale),stale=>{if(stale)reset()}, {flush:'sync'})
-function loaded(event:Event) {
-  const image=event.target as HTMLImageElement
-  if(image.getAttribute('src')!==imageUrl.value)return
-  imageReady.value=!!map.value&&image.naturalWidth===map.value.width&&image.naturalHeight===map.value.height
-  imageError.value=imageReady.value?'':'地图图像尺寸与元数据不一致，请刷新后再操作'
+function imageResult(event:Event) {
+  const node=event.target as Element
+  if(!mounted||!map.value||imageError.value||(node!==probe.value&&node!==layer.value))return
+  const measuring=node===probe.value
+  if(node.getAttribute(measuring?'src':'href')!==imageUrl.value)return
+  if(event.type==='error'){
+    imageError.value=`${mapId.value} 栅格加载失败，请检查地图服务`
+  }else if(measuring){
+    const image=node as HTMLImageElement
+    if(image.naturalWidth!==map.value.width||image.naturalHeight!==map.value.height){
+      imageError.value='地图图像尺寸与元数据不一致，请刷新后再操作'
+    }else probeReady.value=true
+  }else layerReady.value=true
 }
 function point(event:PointerEvent) {
   return map.value&&canvas.value?clientToMap(map.value,canvas.value.getBoundingClientRect(),event.clientX,event.clientY,viewport.value):null
@@ -157,7 +233,11 @@ function up(event:PointerEvent) {
   try{canvas.value?.releasePointerCapture(event.pointerId)}catch{ /* Safe without capture. */ }
 }
 function cancel() {if(drag)reset();markDrag.value=null;gesture=null;gestureActive.value=false}
-function changeMode() {editing.value=!editing.value;panMode.value=false;reset()}
+function changeMode() {
+  if(checkingPose.value||(!editing.value&&(baseBlock.value||!currentPoseMap())))return
+  poseIssue.value=''
+  editing.value=!editing.value;panMode.value=false;reset()
+}
 function zoom(factor:number,anchor?:MapPoint){if(!map.value||gestureActive.value)return;measure();viewport.value=zoomViewport(map.value,viewport.value,factor,anchor)}
 function wheel(event:WheelEvent){if(!map.value||!canvas.value||gestureActive.value)return;const anchor=clientToMap(map.value,canvas.value.getBoundingClientRect(),event.clientX,event.clientY,viewport.value);if(anchor)zoom(event.deltaY<0?1.25:.8,anchor)}
 function resetView(){if(map.value&&!gestureActive.value)viewport.value=fullViewport(map.value)}
@@ -167,13 +247,37 @@ const arrow=computed(()=>{
   const angle=pose.value.yaw-map.value.originYaw,length=Math.max(8,Math.min(map.value.width,map.value.height)*.12)
   return {x:draftPixel.value.x+Math.cos(angle)*length,y:draftPixel.value.y-Math.sin(angle)*length}
 })
-const robotPixel=computed(()=>imageReady.value&&map.value&&selected.value?.active&&store.maps.data?.filter(item=>item.selected).length===1&&!store.maps.stale&&!store.map.stale&&!store.map.data?.stale&&!store.robot.stale&&store.robot.data?.reachable&&!store.robot.data.stale&&store.robot.data.localizationReady&&[store.maps,store.map,store.robot].every(resource=>store.now-resource.updatedAt<15000)?worldToPixel(map.value,store.robot.data.x,store.robot.data.y):null)
+const robotPixel=computed(()=>{
+  const robot=store.robot.data
+  if(!activeGrid.value||!map.value||store.robot.stale||!robot?.reachable||robot.stale||!robot.localizationReady
+    ||(props.now??store.now)-store.robot.updatedAt>=15000)return null
+  return worldToPixel(map.value,robot.x,robot.y)
+})
+function currentPoseMap(){
+  const id=grid.value.displayedId
+  return mounted&&!!id&&id===props.getActiveReading?.().id&&id===selectedReading(store.maps).id
+    &&Date.now()-store.map.updatedAt<15000&&signature.value===mapSignature(store.map.data,id)
+}
 async function submit() {
-  if(submitBlock.value||!pose.value||drag)return
+  if(submitBlock.value||!pose.value||drag||!props.refreshReadings||!currentPoseMap())return
   const value={...pose.value}
+  const run=imageRun.value
   if(!window.confirm(`确认重定位？\n地图：${value.mapId}\nX ${form.x} m / Y ${form.y} m / Z ${form.z} m\n机头朝向 ${form.yaw}°\n请确认这是机器人实际位姿，现场操作员知情。`))return
-  if(submitBlock.value||signature.value!==value.mapKey)return
-  await store.relocate(value,true)
+  poseIssue.value=''
+  checkingPose.value=true
+  try {
+    await props.refreshReadings()
+    if(!mounted)return
+    if(!editing.value||!currentPoseMap()||imageRun.value!==run||signature.value!==value.mapKey||
+      !pose.value||pose.value.x!==value.x||pose.value.y!==value.y||pose.value.z!==value.z||
+      pose.value.yaw!==value.yaw||store.relocateBlock(value)){
+      poseIssue.value='地图、位姿或设备状态已变化，未提交重定位，请重新核对。'
+      return
+    }
+    await store.relocate(value,true)
+  }catch(error){
+    if(mounted)poseIssue.value=error instanceof Error?error.message:'请刷新核对地图与定位状态。'
+  }finally{checkingPose.value=false}
 }
 function reported(){
   const robot=store.robot.data
@@ -185,7 +289,7 @@ const dockPreview=computed(()=>{
   const dock=store.dockPreview
   if(!dock)return null
   if(props.routeMode)return routeMap.value&&routeMapKey.value===dock.mapKey&&routeEditor?.catalog.value?.activeId===dock.mapKey?dock:null
-  return selected.value?.active&&selected.value.id===dock.mapKey&&!store.maps.stale&&!store.map.stale&&!store.map.data?.stale?dock:null
+  return activeGrid.value&&grid.value.displayedId===dock.mapKey?dock:null
 })
 const dockPixel=computed(()=>map.value&&dockPreview.value?worldToPixel(map.value,dockPreview.value.x,dockPreview.value.y):null)
 const chargingPixel=computed(()=>map.value&&dockPreview.value?worldToPixel(map.value,dockPreview.value.chargingX,dockPreview.value.chargingY):null)
@@ -217,14 +321,29 @@ function downMark(event:PointerEvent,index:number){
 
 <template>
   <section class="map-workspace-panel" aria-label="主地图与重定位">
-    <header class="map-workspace-header"><div><strong>{{ routeMode ? '巡检地图' : '地图工作区' }}</strong><small v-if="routeMode">{{ routeMapKey || '请选择巡检地图' }}</small><small v-else>{{ selected?.id || '未选择地图' }} · {{ selected?.active ? '机器人活动地图' : '仅预览 / 不可重定位' }}</small></div><button v-if="!routeMode" data-testid="pose-mode" :disabled="!!baseBlock && !editing" :aria-pressed="editing" @click="changeMode">{{ editing ? '退出重定位' : '重定位' }}</button></header>
-    <p v-if="routePicking && map" class="map-block" role="status">点击地图添加路线点位。退出加点后可拖动点位，保存后生效。</p><p v-else-if="!routeMode && baseBlock" class="map-block" role="status">{{ baseBlock }}</p>
-    <div class="map-view-tools" aria-label="地图视图工具"><button data-testid="map-zoom-in" :disabled="gestureActive" @click="zoom(2)">＋ 放大</button><button data-testid="map-zoom-out" :disabled="gestureActive" @click="zoom(.5)">－ 缩小</button><button data-testid="map-reset" :disabled="gestureActive" @click="resetView">全图</button><button :aria-pressed="panMode" :disabled="gestureActive" @click="panMode=!panMode">{{ panMode?'退出平移':'平移地图' }}</button><small>{{ map ? (map.width/viewport.width).toFixed(1) : '1.0' }}× · 连线为点位顺序示意</small></div>
+    <header class="map-workspace-header">
+      <div v-if="routeMode">
+        <strong>巡检地图</strong><small>{{ routeMapKey || '请选择巡检地图' }}</small>
+      </div>
+      <div v-else>
+        <strong data-testid="grid-heading">栅格预览地图 · {{ grid.displayedId || (grid.phase==='loading'?'加载中':'未就绪') }}</strong>
+        <small v-if="activeGrid">机器人活动地图</small>
+        <small v-else-if="grid.displayedId">{{ activeReading?.id ? '仅预览，机器人使用 ' + activeReading.id : '机器人活动地图待核对' }}</small>
+      </div>
+      <button v-if="!routeMode" data-testid="pose-mode" :disabled="checkingPose || (!!baseBlock && !editing)"
+        :aria-describedby="baseBlock ? relocationReasonId : undefined"
+        :aria-pressed="editing" @click="changeMode">{{ editing ? '退出重定位' : '重定位' }}</button>
+    </header>
+    <p v-if="routePicking && map" class="map-block" role="status">点击地图添加路线点位。退出加点后可拖动点位，保存后生效。</p>
+    <p v-else-if="!routeMode && baseBlock && grid.displayedId" :id="relocationReasonId" class="map-block" role="status">{{ baseBlock }}</p>
+    <p v-if="!routeMode && poseIssue" class="map-block" role="alert">{{ poseIssue }}</p>
+    <div class="map-view-tools" aria-label="地图视图工具"><button data-testid="map-zoom-in" :disabled="gestureActive" @click="zoom(2)">＋ 放大</button><button data-testid="map-zoom-out" :disabled="gestureActive" @click="zoom(.5)">－ 缩小</button><button data-testid="map-reset" :disabled="gestureActive" @click="resetView">全图</button><button :aria-pressed="panMode" :disabled="gestureActive" @click="panMode=!panMode">{{ panMode?'退出平移':'平移地图' }}</button><small>{{ map ? (map.width/viewport.width).toFixed(1) : '1.0' }}×<template v-if="routeMode"> · 连线为点位顺序示意</template></small></div>
     <div class="pose-map-surface">
       <template v-if="map">
-        <img :key="signature" class="map-load-probe" data-testid="pose-map-image" :src="imageUrl" alt="" aria-hidden="true" draggable="false" @load="loaded" @error="imageReady=false;imageError='地图图像加载失败，请检查地图服务'">
+        <img ref="probe" :key="imageRun" class="map-load-probe" data-testid="pose-map-image" :src="imageUrl" alt="" aria-hidden="true" draggable="false" @load="imageResult" @error="imageResult">
         <svg ref="canvas" data-testid="pose-canvas" :class="{ 'pose-editing':editing&&!panMode }" :viewBox="viewBox" aria-label="地图位姿选择，按住选位置并拖动朝向" role="img" tabindex="0" @wheel.prevent="wheel" @pointerdown="down" @pointermove="update" @pointerup="up" @pointercancel="cancel" @lostpointercapture="cancel" @keydown.esc="reset">
-          <image :href="imageUrl" x="0" y="0" :width="map.width" :height="map.height" preserveAspectRatio="none" style="pointer-events:none"/>
+          <image ref="layer" :key="imageRun" data-testid="pose-map-layer" :href="imageUrl"
+            @load="imageResult" @error="imageResult" :opacity="routeMode || imageReady ? 1 : 0" x="0" y="0" :width="map.width" :height="map.height" preserveAspectRatio="none" style="pointer-events:none"/>
           <defs><marker :id="markerId" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#ee8d12"/></marker></defs>
           <circle v-if="robotPixel" :cx="robotPixel.x" :cy="robotPixel.y" :r="Math.max(map.width/100,1)" fill="#16a88a" stroke="#072d29" :stroke-width="Math.max(map.width/500,.3)"><title>机器人上报位置</title></circle>
           <line v-for="segment in routeSegments" :key="segment.index" data-testid="route-segment" :x1="segment.start.x" :y1="segment.start.y" :x2="segment.end.x" :y2="segment.end.y" stroke="#2477b8" stroke-width="2" vector-effect="non-scaling-stroke" style="pointer-events:none"/>
@@ -236,15 +355,18 @@ function downMark(event:PointerEvent,index:number){
           <g v-if="editing && draftPixel" class="pose-draft"><circle :cx="draftPixel.x" :cy="draftPixel.y" :r="Math.max(map.width/100,1)" fill="#ee8d12" stroke="#392207" :stroke-width="Math.max(map.width/500,.3)"/><line v-if="arrow" data-testid="pose-arrow" :x1="draftPixel.x" :y1="draftPixel.y" :x2="arrow.x" :y2="arrow.y" stroke="#ee8d12" :stroke-width="Math.max(map.width/250,.6)" :marker-end="`url(#${markerId})`"/></g>
         </svg>
       </template>
-      <p v-else class="empty">{{ routeMode ? routeMapError || (routeMapKey ? '正在读取 106 栅格地图…' : '选择巡检地图后可预览和加点') : '暂无有效地图，请检查地图服务' }}</p>
+      <p v-else-if="routeMode" class="empty">{{ routeMapError || (routeMapKey ? '正在读取 106 栅格地图…' : '选择巡检地图后可预览和加点') }}</p>
+      <div v-if="!routeMode && !grid.displayedId" :id="relocationReasonId" class="grid-progress" role="status">
+        <span>{{ grid.message }}</span>
+        <button v-if="map && imageError" type="button" data-testid="grid-reload" @click="reloadImage">重新加载栅格</button>
+      </div>
     </div>
     <form v-if="editing" class="pose-form" @submit.prevent="submit">
-      <div class="pose-fields"><label v-for="(label,key) in {x:'X / 米',y:'Y / 米',z:'Z / 米',yaw:'朝向 / °'}" :key="key">{{ label }}<input v-model="form[key]" :data-testid="`pose-${key}`" type="number" step="any" :min="key==='yaw'?-180:undefined" :max="key==='yaw'?180:undefined" :disabled="store.directOperation.pending" required></label></div>
+      <div class="pose-fields"><label v-for="(label,key) in {x:'X / 米',y:'Y / 米',z:'Z / 米',yaw:'朝向 / °'}" :key="key">{{ label }}<input v-model="form[key]" :data-testid="`pose-${key}`" type="number" step="any" :min="key==='yaw'?-180:undefined" :max="key==='yaw'?180:undefined" :disabled="checkingPose || store.directOperation.pending" required></label></div>
       <p class="hint">{{ submitBlock || hint || '拖拽预览后确认；拖动不会下发指令' }}</p>
-      <div class="pose-actions"><button type="button" @click="reset" :disabled="store.directOperation.pending">清除草稿</button><button class="primary" type="submit" data-testid="pose-submit" :disabled="!!submitBlock || store.directOperation.pending">{{ store.directOperation.pending?'等待结果…':'确认重定位' }}</button></div>
+      <div class="pose-actions"><button type="button" @click="reset" :disabled="checkingPose || store.directOperation.pending">清除草稿</button><button class="primary" type="submit" data-testid="pose-submit" :disabled="!!submitBlock || store.directOperation.pending">{{ checkingPose?'核对中…':store.directOperation.pending?'等待结果…':'确认重定位' }}</button></div>
       <button type="button" :disabled="!!baseBlock||store.robot.stale" @click="reported">填入上报位姿（仅辅助）</button>
-      <details><summary>定位诊断与实际提交参数</summary><p class="hint">{{ selected?.id }} · X {{ form.x }} / Y {{ form.y }} / Z {{ form.z }} 米 · 朝向 {{ form.yaw }}° / {{ pose?.yaw ?? '—' }} rad</p><p class="hint">{{ store.directOperation.error||store.directOperation.message||'与内部工具共用 RELOCATE 接口。设备0x0001需核对地图与实际位姿，不自动重试。' }}</p></details>
+      <details><summary>定位诊断与实际提交参数</summary><p class="hint">{{ grid.displayedId }} · X {{ form.x }} / Y {{ form.y }} / Z {{ form.z }} 米 · 朝向 {{ form.yaw }}° / {{ pose?.yaw ?? '—' }} rad</p><p class="hint">{{ store.directOperation.error||store.directOperation.message||'与内部工具共用 RELOCATE 接口。设备0x0001需核对地图与实际位姿，不自动重试。' }}</p></details>
     </form>
-    <footer v-else-if="!routeMode" class="map-workspace-footer">按“重定位”进入位姿设置 · <a :href="legacyHref('/internal.html')" target="_blank" rel="noopener">地图选择与内部工具 ↗</a></footer>
   </section>
 </template>

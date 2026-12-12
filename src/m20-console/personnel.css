@@ -1,0 +1,87 @@
+.personnel-page {
+  height: 100%;
+  max-width: 1350px;
+  margin-inline: auto;
+  padding: clamp(10px, 1.6vw, 24px);
+  overflow: auto;
+  overflow-wrap: anywhere;
+  scroll-padding-block: 16px;
+  line-height: 1.5;
+}
+.personnel-page :is(h1, h2, h3) { margin: 0; color: var(--ui-text); line-height: 1.4; }
+.personnel-page h1 { font-size: 22px; }
+.personnel-page h2 { font-size: 18px; }
+.personnel-page h3 { font-size: 16px; margin-top: 18px; }
+.personnel-page :is(small, .muted, figcaption) { font-size: 12px; font-weight: 400; color: var(--ui-muted); }
+.personnel-heading, .personnel-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.personnel-heading { justify-content: space-between; }
+.personnel-actions { margin-block: 12px; }
+.personnel-page :is(button, input, textarea, select) { min-width: 0; max-width: 100%; }
+.personnel-page :is(input:not([type=checkbox]), select, textarea) {
+  padding: 9px;
+  background: var(--ui-inset);
+  color: var(--ui-text);
+  border: 1px solid var(--ui-line);
+  border-radius: var(--ui-radius);
+  font: inherit;
+}
+.personnel-page :is(textarea, h2):focus { outline: 2px solid var(--ui-accent); outline-offset: 3px; }
+.personnel-page textarea { resize: vertical; }
+.personnel-page input[type=file] { display: block; margin-top: 6px; }
+.personnel-query input { width: min(190px, 100%); }
+.personnel-card {
+  background: var(--ui-surface);
+  border: 1px solid var(--ui-line);
+  border-radius: var(--ui-radius);
+  padding: clamp(12px, 1.5vw, 20px);
+  margin-block: 14px;
+}
+.personnel-page .personnel-fields { display: grid; gap: 12px 18px; max-width: 800px; }
+.personnel-page .personnel-login { max-width: 420px; margin: 24px auto; }
+.personnel-editor { grid-template-columns: repeat(2, minmax(0, 1fr)); margin-top: 14px; }
+.personnel-fields label { display: grid; gap: 6px; }
+.personnel-wide { grid-column: 1 / -1; }
+.personnel-fields .personnel-active { display: flex; align-items: center; }
+.personnel-editor button { justify-self: start; min-width: 140px; }
+.personnel-table { margin-block: 8px; overflow: auto; }
+.personnel-table table { width: 100%; table-layout: fixed; border-collapse: collapse; }
+.personnel-table :is(td, th) {
+  padding: 9px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: left;
+  border-bottom: 1px solid var(--ui-line);
+}
+.personnel-table th { background: var(--ui-raised); color: var(--ui-muted); font-weight: 500; }
+.personnel-table th:nth-child(4) { width: 70px; }
+.personnel-table th:last-child { width: 140px; }
+.personnel-page .personnel-notice { padding: 10px; background: var(--ui-selected); border-left: 3px solid var(--ui-accent); }
+.personnel-page [role=alert] { color: var(--ui-danger); }
+.personnel-page .personnel-notice[role=alert] { background: var(--ui-danger-bg); border-color: var(--ui-danger-line); }
+.personnel-detail:has(.personnel-tag) { border-color: var(--ui-warning); }
+.personnel-detail .personnel-notice { margin-block: 12px; }
+.personnel-page .personnel-detail li, .personnel-page [role=alert] { white-space: normal; overflow-wrap: anywhere; }
+.personnel-tag { display: inline-block; color: var(--ui-warning); background: var(--ui-warning-bg); padding: 5px 8px; margin: 4px 4px 4px 0; border-radius: var(--ui-radius); }
+.personnel-photos { display: flex; gap: 16px; flex-wrap: wrap; margin-block: 12px; }
+.personnel-photos img { width: 128px; height: 128px; max-width: 100%; object-fit: contain; }
+.personnel-photos figure { margin: 0; max-width: 180px; }
+.personnel-page ul { padding-inline-start: 18px; }
+.personnel-page li { margin-block: 6px; }
+@media (max-width: 760px) {
+  .personnel-editor { grid-template-columns: minmax(0, 1fr); }
+  .personnel-query input { flex: 1 1 130px; }
+  .personnel-actions { gap: 6px; }
+  .personnel-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .personnel-table :is(table, tbody) { display: block; }
+  .personnel-table tr { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; border-top: 1px solid var(--ui-line); padding-block: 10px; }
+  .personnel-table td { max-width: 100%; min-width: 0; padding: 0; border: 0; }
+  .personnel-table td:first-child { font-weight: 600; }
+  .personnel-table td:nth-child(2)::before { content: '工号 '; color: var(--ui-muted); }
+  .personnel-table td:nth-child(3) { flex-basis: 100%; color: var(--ui-muted); }
+  .personnel-table td:last-child { margin-inline-start: auto; }
+}

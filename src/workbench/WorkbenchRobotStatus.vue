@@ -1,8 +1,7 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, watch } from 'vue'
+import { computed, inject, onBeforeUnmount, watch } from 'vue'
 import { Bot } from 'lucide-vue-next'
-import { request } from '../m20-console/api'
-import { createPoller, createResource } from '../m20-console/polling'
+import { consoleKey } from '../m20-console/store'
 import type { Robot } from '../m20-console/types'
 import RobotPoseCard from './RobotPoseCard.vue'
 import type { WorkbenchOdometry } from './useWorkbenchOdometry'
@@ -10,34 +9,21 @@ import type { WorkbenchOdometry } from './useWorkbenchOdometry'
 defineProps<{ odometry: WorkbenchOdometry | null }>()
 const emit = defineEmits<{ telemetry: [robot: Robot | null] }>()
 
-const status = reactive(createResource<Robot>())
-const controller = new AbortController()
-const poller = createPoller(async () => {
-  try {
-    const robot = await request<Robot>('/api/robot/status', { signal: controller.signal }, 5000)
-    if (!controller.signal.aborted) status.accept(robot)
-  } catch (error) {
-    if (!controller.signal.aborted) status.fail(error)
-  }
-}, 3000)
-
-onMounted(poller.start)
-onBeforeUnmount(() => {
-  poller.stop()
-  controller.abort()
-  emit('telemetry', null)
-})
+const store = inject(consoleKey)!
+const status = store.robot
+onBeforeUnmount(() => emit('telemetry', null))
+const expired = computed(() => store.now - status.updatedAt >= 15000)
 
 const onlineRobot = computed(() => {
   const robot = status.data
-  return !status.stale && robot?.reachable && !robot.stale ? robot : null
+  return !status.stale && !expired.value && robot?.reachable && !robot.stale ? robot : null
 })
 watch(onlineRobot, robot => emit('telemetry', robot), { immediate: true })
 
 const connection = computed(() => {
   if (status.loading) return '读取中'
   if (status.error || !status.data) return '状态不可用'
-  if (status.data.stale) return '状态过期'
+  if (status.data.stale || expired.value) return '状态过期'
   return status.data.reachable ? '在线' : '离线'
 })
 

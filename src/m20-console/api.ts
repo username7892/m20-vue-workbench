@@ -36,12 +36,22 @@ export async function request<T = unknown>(path: string, init: RequestInit = {},
   }
 }
 
-export async function startTask(routeId: string, mode: TaskMode, siteConfirmed: boolean, key: string, autonomousPatrol=mode==='PATROL', dockCoordinateRevision?:number,
-  patrol?: { routeVersion?: number; mapKey?: string }) {
-  if (!siteConfirmed) throw new Error('请先确认现场安全条件')
-  if (!routeId) throw new Error('请选择已保存路线')
-  return request<Task>('/api/tasks', { method: 'POST', headers: { 'Idempotency-Key': key }, body: JSON.stringify({ routeId, mode, siteConfirmed, autonomousPatrol: mode==='PATROL'&&autonomousPatrol, workflowVersion: patrol ? 3 : 2, dockCoordinateRevision, routeVersion: patrol?.routeVersion, dockMapKey: patrol?.mapKey }) }, 75000)
+export function taskRequest(routeId: string, mode: TaskMode, autonomousPatrol: boolean,
+  version: { mapKey: string; routeVersion: number; dockCoordinateRevision?: number; dockMapId?: number }) {
+  if (!routeId || !version.mapKey || !Number.isSafeInteger(version.routeVersion)) throw new Error('缺少路线或地图版本')
+  return {
+    routeId, mode, siteConfirmed: true, autonomousPatrol: mode === 'PATROL' && autonomousPatrol,
+    workflowVersion: 3, routeVersion: version.routeVersion, dockMapKey: version.mapKey,
+    dockCoordinateRevision: version.dockCoordinateRevision, dockMapId: version.dockMapId,
+  }
 }
+
+export function startTask(body: ReturnType<typeof taskRequest>, key: string) {
+  return request<Task>('/api/tasks', {
+    method: 'POST', headers: { 'Idempotency-Key': key }, body: JSON.stringify(body),
+  }, 75000)
+}
+
 export function taskAction(id: string, action: TaskAction, key: string) {
   return request<Task>(`/api/tasks/${encodeURIComponent(id)}/${action}`, { method: 'POST', headers: { 'Idempotency-Key': key } }, 75000)
 }

@@ -49,7 +49,7 @@ export function useWorkbenchSimulation(tasks) {
   const demoRoutes = computed(() => demoRoutesForMap(map.value))
   const routes = computed(() => {
     const currentMap = map.value
-    const configured = tasks.value.filter(task => task?.mapId === currentMap.id
+    const configured = tasks.value.filter(task => task?.mapId === currentMap.id && !task.gosRouteId
       && typeof task.id === 'string' && task.id && typeof task.name === 'string' && task.name.trim()
       && Array.isArray(task.points) && task.points.length > 0 && task.points.every(point => mapContainsPoint(currentMap, point)))
     return [...configured.map(task => ({ id: task.id, label: task.name, points: task.points })), ...demoRoutes.value]
@@ -104,13 +104,13 @@ export function useWorkbenchSimulation(tasks) {
   function toggleEmergency() {
     emergency.value = !emergency.value
     if (!emergency.value) {
-      notice.value = '模拟急停已解除'
+      notice.value = '模拟急停已解除。回放和本地任务需手动继续。'
       return
     }
     running.value = false
     mapping.value = false
     release()
-    notice.value = '模拟急停已触发，移动和任务已暂停'
+    notice.value = '模拟急停已触发。模拟导航、遥控和建图已停止，回放和本地任务已暂停。'
   }
 
   function selectMap(id) {
