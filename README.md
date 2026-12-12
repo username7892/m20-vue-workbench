@@ -4,16 +4,54 @@
 
 工作台的分栏和部分入口参考了 QuadPatrol 界面。地图、点云与相机画面在项目内生成。[参考项目](https://github.com/KunKunXiang/QuadPatrol)
 
-## 启动
+## 在另一台电脑开发
 
-使用 Node.js 22.12 或更新版本。
+安装 Node.js 22.12 或更新版本。本次验证使用 Node.js 22.23.4，有 nvm 时可在仓库根目录执行 `nvm install` 和 `nvm use`。
+
+第一次下载使用有仓库权限的 GitHub 账号。
+
+```sh
+git clone https://github.com/username7892/m20-vue-workbench.git
+cd m20-vue-workbench
+```
+
+已有仓库时，先保存本地改动，在仓库内执行以下命令。`git fetch` 只更新远端引用，`merge --ff-only` 将当前 main 快进到已下载的版本。若本地有独立提交，快进会停止并保留这些提交。
+
+```sh
+git fetch origin
+git switch main
+git merge --ff-only origin/main
+```
+
+首次开发可从更新后的 main 建立自己的分支，然后安装锁定的依赖并启动仿真。
+
+```sh
+git switch -c dev/inspection-ui
+npm ci
+npm run sim
+```
+
+安装依赖后即可离线使用。修改 Vue 文件时页面自动更新。运行 `npm test` 检查接口与仿真数据，运行 `npm run build` 验证正式构建。
+
+| 页面 | 可验证内容 |
+| --- | --- |
+| [实时工作台预览](http://127.0.0.1:5179/inspection) | 合成车间的 2D 栅格、3D 点云、模拟电量和每秒 10 次的位姿更新。保留实机界面的原有标签，页面左下角标明本地仿真。 |
+| [仿真测试](http://127.0.0.1:5179/inspection?view=simulation) | 连接模拟设备，选择「总装车间」等演示地图，点击「地图点选」，在图中按下并拖动设置朝向。点击「确认位姿」，选「车间外围巡检」，再点「切换地图并开始导航」。 |
+| [仿真路线编辑](http://127.0.0.1:5179/inspection?view=simulation-tasks) | 在浏览器内编辑模拟巡检路线。保存的数据属于当前浏览器和端口。 |
+| [位姿回放](http://127.0.0.1:5179/pose-demo.html) | 播放合成点云场景、轨迹和模拟人员事件。「演示车间 · 位姿回放」用于回放，交互式巡检请切到「演示地图」。 |
+
+`npm run sim` 使用独立的 Vite 配置，只监听 `127.0.0.1:5179`。它不加载现场环境文件，不启动 SSH、ROS、设备代理和录像服务。模拟接口只读，写请求返回 405，未模拟的接口返回 404。真实视频、RFID 硬件、人员库和实机任务执行需要现场服务。仓库不包含实采地图、私钥、账号、录包或录像。
+
+合成场景复用 `src/workbench/map/generateScene.js`，仿真接口在 `scripts/simulation.js`。正式的开发与生产入口保持独立。2026-12-12 核对的 GOS 镜像为 `m20-vue-workbench:8ee2617-lan-video`，对应提交 `2ed3898`。用 `git diff 2ed3898..HEAD` 查看此后的修改。
+
+## 实机联调与普通开发
 
 ```sh
 npm ci
 npm run dev
 ```
 
-打开 [巡检工作台](http://127.0.0.1:5178/inspection)。选择一张演示地图并连接模拟设备，即可体验位姿设定、巡检、建图和遥控。保存的演示地图存放在当前浏览器。
+打开 [巡检工作台](http://127.0.0.1:5178/inspection)。本机单独配置实机服务后方可联调。仅体验交互式模拟时，建议使用上面的 `npm run sim`。
 
 ## M20 实机功能
 
