@@ -24,10 +24,21 @@ export function readingIssue(resource: Reading, now: number, maxAge = snapshotLi
     return '网络异常'
   }
   if (resource.loading) return '正在读取'
-  if (resource.stale || !resource.updatedAt || now - resource.updatedAt >= maxAge) return '页面未及时更新'
+  if (resource.stale || !Number.isFinite(resource.updatedAt) || resource.updatedAt <= 0 || now - resource.updatedAt >= maxAge) return '页面未及时更新'
   if (resource.updatedAt > now + futureTolerance) return '时间待核对'
   if (resource.data == null) return '未收到数据'
   if (typeof resource.data !== 'object' || Array.isArray(resource.data)) return '响应格式异常'
+  return ''
+}
+
+// Compare source timestamps with their own receipt as well as the current clock.
+// A future sample must not become authoritative just because the page stayed open.
+function sampleIssue(value: unknown, received: number, now: number, label: string) {
+  const time = deviceTime(value)
+  if (value == null || value === '') return label + '未提供'
+  if (!Number.isFinite(time)) return label + '格式无效'
+  if (time > received) return label + '晚于接收时间，请核对时钟'
+  if (now - time >= snapshotLifetime) return label + '已过期'
   return ''
 }
 
@@ -36,9 +47,10 @@ export function gatewayStatus(resource: Reading & { data: Health | null }, now: 
   const data = issue ? null : resource.data
   const status = data?.status
   const time = deviceTimeText(data?.time, now)
-  const reported = deviceTime(data?.time)
-  const timeIssue = time === '时间待核对' ? time : now - reported >= snapshotLifetime ? '服务时间已过期' : ''
-  const reason = issue || timeIssue || (status === 'UP' || status === 'DOWN' || status === 'OUT_OF_SERVICE' ? '' : '状态待核对')
+  const timeIssue = sampleIssue(data?.time, resource.updatedAt, now, '服务时间')
+  const mismatch = data?.epochMillis != null && data.epochMillis !== deviceTime(data.time)
+  const reason = issue || timeIssue || (mismatch ? '服务时间与毫秒时间戳不一致' : '')
+    || (status === 'UP' || status === 'DOWN' || status === 'OUT_OF_SERVICE' ? '' : '状态待核对')
   const online = !reason && status === 'UP'
   const label = online ? '网关在线' : !reason ? '网关服务不可用' : resource.loading ? '网关正在读取' : '网关状态未知'
   const mode = data?.mode === 'MOCK' ? '模拟接入' : data?.mode === 'REAL' ? '实机接入模式' : data?.mode === 'GATEWAY' ? '网关模式' : ''
@@ -46,6 +58,7 @@ export function gatewayStatus(resource: Reading & { data: Health | null }, now: 
 }
 
 const codes = new Map([
+  ['LOCALIZATION_SOFTWARE_NOT_READY', '定位服务未就绪'],
   ['TIMEOUT', '通信超时'], ['COMMUNICATION', '设备通信异常'],
   ['INVALID_FRAME', '响应帧异常'], ['UNEXPECTED_SOURCE', '响应来源异常'],
 ])
@@ -59,10 +72,6 @@ function robotError(code: unknown) {
     if (/^0x[\da-f]{4}$/i.test(code)) return '设备错误码 ' + code
   }
   return '设备返回异常，错误码待核对'
-}
-
-export function deploymentLabel(value: string) {
-  return /^[\w-]{1,48}$/.test(value) && !/(token|secret|password|auth|epc|E0F$)/i.test(value) ? value : ''
 }
 
 function batteryText(data: Robot, now: number) {
@@ -84,7 +93,8 @@ export function robotStatus(resource: Reading & { data: Robot | null }, now: num
   const time = deviceTime(data?.observedAt)
   const timeText = deviceTimeText(data?.observedAt, now)
   const old = now - time >= snapshotLifetime
-  const timely = !old && Number.isFinite(time) && time <= now + futureTolerance
+  const timeIssue = sampleIssue(data?.observedAt, resource.updatedAt, now, '设备观测时间')
+  const timely = !timeIssue
   const unreachable = data?.reachable === false
   const valid = !!data && data.reachable === true && data.stale === false && timely
   let label = '机器人状态未知'
@@ -97,7 +107,7 @@ export function robotStatus(resource: Reading & { data: Robot | null }, now: num
     } else if (!timely || data.stale !== false) {
       label = timeText === '未提供' ? '服务报告可达，时间未提供' : '机器人当前可达性待核对'
       reason = old || data.stale === true ? '设备读数已过期'
-        : data.stale !== false ? '读数有效性待核对' : ''
+        : timeIssue || '读数有效性待核对'
     } else {
       label = '机器人可达'
     }
@@ -115,4 +125,15 @@ export function robotStatus(resource: Reading & { data: Robot | null }, now: num
     location: ready(data?.localizationReady), navigation: ready(data?.navigationReady),
     battery, previous, time, currentBattery: valid && battery.endsWith('%') ? battery : '',
   }
+}
+
+type Telemetry = { health: Resource<Health>; robot: Resource<Robot> }
+
+export function telemetryIssue({ health, robot }: Telemetry, now: number) {
+  const service = gatewayStatus(health, now)
+  const device = robotStatus(robot, now)
+  return [
+    !service.online && (service.reason ? '网关 ' + service.reason : service.label),
+    !device.valid && (device.reason ? '机器人 ' + device.reason : device.label),
+  ].filter(Boolean).join('。')
 }

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { telemetryIssue } from './deviceDiagnostics'
 import { computed, inject, onUnmounted, reactive, ref, watch } from 'vue'
 import { HttpError } from './api'
 import { consoleKey } from './store'
@@ -53,9 +54,9 @@ const saveBlock=computed(()=>{
   return ''
 })
 const robotBlock=computed(()=>{
-  const resource=store.robot,robot=resource.data
+  const robot=store.robot.data
   if(saving.value)return '保存处理中'
-  if(resource.loading||resource.stale||resource.error||!robot?.reachable||robot.stale||store.now-resource.updatedAt>15000)return '机器人上报位姿不可达或已过期，请刷新后核实'
+  if(!robot||telemetryIssue(store,store.now))return '机器人上报位姿不可达或已过期，请刷新后核实'
   if(![robot.x,robot.y,robot.z,robot.yaw].every(value=>typeof value==='number'&&Number.isFinite(value))||Math.abs(robot.yaw)>Math.PI)return '机器人 X/Y/Z 或朝向不完整，不能假定缺失坐标'
   return ''
 })

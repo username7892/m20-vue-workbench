@@ -1,11 +1,14 @@
+import { samePointActions } from '../shared/routeChecks.js'
+import { chargingBlock, routeFeatureBlock } from './patrolReadiness'
 import { reactive, watch, type InjectionKey } from 'vue'
 import {rememberPatrolRoute} from './patrolRoutePreference'
 import { HttpError, request, requestId, startTask, taskAction, taskRequest } from './api'
 import { createPoller, createResource, type Resource } from './polling'
+import { telemetryIssue } from './deviceDiagnostics'
 import { createDirectControl } from './directControl'
 import { createConfigurationControl } from './configuration'
 import { createControlSession, type ReadScope } from './controlSession'
-import { verified, scheduleReadBlock } from './capabilities'
+import { deployment, verified, scheduleReadBlock } from './capabilities'
 import { matchesRouteBinding } from './routeMaps'
 import { scheduleMotionBlock } from './patrolSchedule'
 import { createSettingsOperations, initialSettingsState } from './settingsOperations'
@@ -17,6 +20,7 @@ import type { MapSession,PatrolSchedule,DockPreview } from './types'
 import type { Health, Robot, Route, RouteMapBinding, Task, MapMetadata, MapOption, Video, TaskMode, TaskAction, DetectionStreams } from './types'
 
 interface LaunchOptions {
+  mapRevision?: string
   dockCoordinateRevision?: number
   mapKey?: string
   routeVersion?: number
@@ -30,6 +34,8 @@ interface PendingLaunch extends LaunchOptions {
   dockMapId?: number
   backendId?: string
   deviceId?: string
+  backendVersion?: string
+  deviceVersion?: string
   request?: ReturnType<typeof taskRequest>
   malformed?: boolean
 }
@@ -75,6 +81,7 @@ export function createConsoleStore({ mapControlsOnly = false } = {}) {
   let readController: AbortController | undefined
   let readBatch: Promise<void> | undefined
   let polling = false
+  let clock: ReturnType<typeof setInterval> | undefined
 
   function syncPendingLaunch() {
     if (!state.busy && !state.pendingLaunch) state.pendingLaunch = restorePending()
@@ -130,11 +137,14 @@ export function createConsoleStore({ mapControlsOnly = false } = {}) {
     }
     if (scope === 'paused') {
       polling = false
+      clearInterval(clock)
       poller.stop()
       return
     }
     if (!polling) {
       polling = true
+      // Keep expiry reactive even while a read is stalled. Submit checks use Date.now().
+      clock = setInterval(() => { state.now = Date.now() }, 1000)
       const previous = readBatch
       poller.start()
       if (previous) void refreshFresh()
@@ -203,33 +213,37 @@ export function createConsoleStore({ mapControlsOnly = false } = {}) {
     state.task.accept(current)
     return current
   }
+  function launchTargetChanged() {
+    const pending = state.pendingLaunch
+    if (!pending) return false
+    return (['deviceId', 'backendId', 'deviceVersion', 'backendVersion'] as const)
+      .some(field => pending[field] !== undefined && pending[field] !== deployment[field])
+  }
   async function dismissLaunch(key: string, confirmed: boolean) {
     const valid = state.beginOperation()
     const pending = state.pendingLaunch
-    if (!confirmed || !pending || pending.malformed ||
-      (pending.deviceId && pending.deviceId !== verified.deviceId) ||
-      (pending.backendId && pending.backendId !== verified.backendId) || await checkLaunch(key)) return false
-    if (!valid() || !canCheckLaunch(key) || restorePending()?.key !== key || !fresh(state.robot)
-      || !state.robot.data?.reachable || state.robot.data.stale || !fresh(state.health) || state.health.data?.status !== 'UP') return false
+    if (!confirmed || !pending || pending.malformed || launchTargetChanged() || await checkLaunch(key)) return false
+    if (!valid() || !canCheckLaunch(key) || restorePending()?.key !== key || telemetryIssue(state, Date.now())) return false
     sessionStorage.removeItem(pendingStorageKey)
     state.pendingLaunch = null
     state.operationError = ''
     state.operationMessage = '已人工核对并解除本地等待，不表示任务成功、失败或取消。'
     return true
   }
-  async function bindRouteMap(route: Route, mapKey: string, valid?: () => boolean) {
+  async function bindRouteMap(route: Route, mapKey: string, mapRevision: string, valid?: () => boolean) {
     if (valid && !valid()) throw new Error('页面或操作已变更，请重新核对所属地图')
     const result = await config.writeConfiguration(async () => {
       state.routeMaps.invalidate()
       state.routeMaps.stale = true
       const binding = await request<RouteMapBinding>('/api/workbench/route-maps/' + encodeURIComponent(route.id), {
-        method: 'PUT', body: JSON.stringify({ mapKey, routeVersion: route.version }),
-      })
-      if (!binding || !matchesRouteBinding(route, [binding], mapKey)) throw new Error('地图绑定响应无效，请重新读取')
+        method: 'PUT', body: JSON.stringify({ mapKey, routeVersion: route.version, mapRevision }),
+      }, 28000)
+      if (!binding || !matchesRouteBinding(route, [binding], mapKey, mapRevision)) throw new Error('地图绑定响应无效，请重新读取')
       await refreshFresh()
       const current = state.routes.data?.find(r => r.id === route.id)
-      if (!fresh(state.routes) || !fresh(state.routeMaps) || current?.version !== route.version || !matchesRouteBinding(route, state.routeMaps.data, mapKey)) {
-        throw new Error('地图绑定尚未同步，请读取服务器版本核对')
+      if (!fresh(state.routes) || !fresh(state.routeMaps) || current?.version !== route.version || !samePointActions(route.points, current?.points)
+          || !matchesRouteBinding(route, state.routeMaps.data, mapKey, mapRevision)) {
+        throw new Error('路线版本、点位动作或地图绑定尚未同步，请读取服务器版本核对')
       }
     }, false, 'routes', { routeId: route.id, revision: route.version, mapKey })
     if (!result.ok) throw new Error(config.configuration.error)
@@ -239,18 +253,18 @@ export function createConsoleStore({ mapControlsOnly = false } = {}) {
     if (reason) return reason
     if (state.picking) return '请先结束重定位点选'
     if (!fresh(state.mapSession) || state.mapSession.data?.mapping !== false) return '建图状态未知或正在建图'
-    if (state.robot.data?.hardwareEmergencyStop !== 0 || state.robot.data.chargeState !== 0) return '请核对实机急停与充电状态'
-    return ''
+    if (state.robot.data?.hardwareEmergencyStop !== 0) return '请核对实机急停状态'
+    return chargingBlock(state.robot.data.chargeState)
   }
   function chargeBlock() {
     return !verified.charge ? '当前后端未验证回桩充电' : motionBlock()
   }
-  function routeForLaunch(routeId: string, mapKey?: string, routeVersion?: number) {
+  function routeForLaunch(routeId: string, mapKey?: string, routeVersion?: number, mapRevision?: string | null) {
     if (!mapKey || ![state.routes, state.routeMaps, state.maps].every(fresh)) return null
     const active = state.maps.data?.filter(m => m.active)
     const route = state.routes.data?.find(r => r.id === routeId)
     if (!route?.points?.length || route.version !== routeVersion || active?.length !== 1 || active[0]?.id !== mapKey) return null
-    return matchesRouteBinding(route, state.routeMaps.data, mapKey) ? route : null
+    return matchesRouteBinding(route, state.routeMaps.data, mapKey, mapRevision) ? route : null
   }
   async function launch(routeId: string, mode: TaskMode, confirmed: boolean, autonomousPatrol = true, options: LaunchOptions = {}) {
     syncPendingLaunch()
@@ -258,9 +272,11 @@ export function createConsoleStore({ mapControlsOnly = false } = {}) {
     const blocked = mode === 'CHARGE' ? chargeBlock() : motionBlock()
     if (blocked) { state.operationError = blocked; return }
     const { mapKey, routeVersion, dockCoordinateRevision } = options
-    const route = routeForLaunch(routeId, mapKey, routeVersion)
+    const route = routeForLaunch(routeId, mapKey, routeVersion, options.mapRevision)
     if (!mapKey || !route || routeVersion === undefined) { state.operationError = '活动地图或路线绑定版本发生变化，请重新核对'; return }
     if (!state.robot.data?.localizationReady || !state.robot.data.navigationReady) { state.operationError = '定位或导航尚未就绪'; return }
+    const unsupported = routeFeatureBlock(route, verified.charge)
+    if (unsupported) { state.operationError = unsupported; return }
     const needsDock = mode === 'CHARGE' || route.points.some(point => point.pointTask?.action === 'CHARGE')
     const dockMapId = needsDock ? (mode === 'CHARGE' ? route.points[0] : route.points.at(-1))?.mapId : undefined
     if (needsDock && (!verified.charge || !Number.isSafeInteger(dockMapId) || !Number.isSafeInteger(dockCoordinateRevision))) {
@@ -277,26 +293,27 @@ export function createConsoleStore({ mapControlsOnly = false } = {}) {
     const body = taskRequest(routeId, mode, autonomousPatrol, { mapKey, routeVersion, dockCoordinateRevision, dockMapId })
     const pending = {
       ...options, routeId, mode, key: requestId(), autonomousPatrol: body.autonomousPatrol, dockMapId,
-      backendId: verified.backendId, deviceId: verified.deviceId, request: body,
+      backendId: deployment.backendId, deviceId: deployment.deviceId, request: body,
+      backendVersion: deployment.backendVersion, deviceVersion: deployment.deviceVersion,
     }
     try { sessionStorage.setItem(pendingStorageKey, JSON.stringify(pending)) }
     catch { state.operationError = '无法保存幂等请求，已阻止启动，请启用浏览器会话存储后重试'; return }
     state.pendingLaunch = pending
     await sendLaunch(pending)
   }
-  function act(id: string, action: TaskAction) {
+  function act(id: string, action: TaskAction, mapRevision?: string | null) {
     if (!fresh(state.task) || state.task.data?.id !== id) { state.operationError = '任务已变更，请重新核对'; return }
     if (action === 'resume') {
       const task = state.task.data
-      const reason = scheduleReadBlock(state.schedule) || scheduleMotionBlock(state.schedule.data)
+      const reason = telemetryIssue(state, Date.now()) || scheduleReadBlock(state.schedule) || scheduleMotionBlock(state.schedule.data)
       const mapKey = state.maps.data?.find(map => map.active)?.id
       if (reason || direct.directOperation.uncertain || config.configuration.uncertain || state.pendingLaunch ||
         state.settingsOperation.uncertain || !fresh(state.mapSession) || state.mapSession.data?.mapping !== false ||
-        !fresh(state.health) || !state.health.data?.controlEnabled || !fresh(state.robot) || !state.robot.data?.reachable ||
+        !fresh(state.health) || state.health.data?.controlEnabled !== true || !fresh(state.robot) || !state.robot.data?.reachable ||
         state.robot.data.stale || state.robot.data.hardwareEmergencyStop !== 0 || state.robot.data.chargeState !== 0 ||
         !state.robot.data.navigationReady || !state.robot.data.localizationReady || task.status !== 'PAUSED' ||
         (!verified.charge && task.route?.points?.some(point => point.pointTask?.action === 'CHARGE')) ||
-        !routeForLaunch(task.route?.id, mapKey, task.route?.version)) {
+        !routeForLaunch(task.route?.id, mapKey, task.route?.version, mapRevision)) {
         state.operationError = reason || '继续前请核对任务、设备和地图绑定状态'
         return
       }
@@ -315,7 +332,7 @@ export function createConsoleStore({ mapControlsOnly = false } = {}) {
     },
     refresh, refreshFresh, setScope,
     resetRfidAccess: rfid.reset, observeRfidDetails: rfid.observeDetails,
-    canCheckLaunch, checkLaunch, dismissLaunch,
+    canCheckLaunch, checkLaunch, dismissLaunch, launchTargetChanged,
     ...settings,
     start() { setScope(mapControlsOnly ? 'map' : 'full') },
     stop,

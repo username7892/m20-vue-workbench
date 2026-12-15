@@ -26,6 +26,8 @@ const pending = ref('')
 const cloud = shallowRef({ id: '', phase: 'idle', message: '' })
 const listIssue = computed(() => mapListIssue(store.maps, props.now))
 const maps = computed(() => listIssue.value ? [] : store.maps.data!)
+const missingOnNos = computed(() => props.catalog?.maps && !listIssue.value
+  ? maps.value.filter(map => !props.catalog!.maps.includes(map.id)).map(map => map.id) : [])
 const target = computed(() => maps.value.find(m => m.id === candidate.value))
 const targetIssue = computed(() => listIssue.value || (!candidate.value ? '请选择待操作地图'
   : !target.value ? '原地图已不可用，请重新选择' : ''))
@@ -40,6 +42,7 @@ const switchOutstanding = computed(() => Boolean(mapSwitchRequest.value || store
 
 function optionLabel(id: string) {
   const labels = [id]
+  if (missingOnNos.value.includes(id)) labels.push('仅 GOS 目录')
   if (props.activeReading.id === id) labels.push('机器人活动')
   if (props.selectedReading.id === id) labels.push(gridVisible.value ? '当前预览' : gridError.value ? '加载失败' : '栅格加载中')
   return labels.join(' · ')
@@ -185,6 +188,7 @@ async function operate(operation: Operation) {
     <small v-if="candidate.length > 20" class="candidate-name">{{ candidate }}</small>
     <p v-if="listIssue" class="map-error" role="status">{{ listIssue }}</p>
     <p v-else-if="!maps.length" class="map-help">暂无可用地图</p>
+    <p v-if="missingOnNos.length" class="map-warning" role="status">仅 GOS 列出 {{ missingOnNos.join('、') }}，NOS 暂无对应地图，不能用于路线绑定或应用到实机。</p>
     <dl class="map-readings">
       <div><dt>栅格预览地图</dt><dd data-testid="map-grid-label">{{ gridLabel }}</dd></div>
       <div><dt>机器人活动地图</dt><dd data-testid="map-active-label">{{ activeReading.id || '待核对' }}</dd></div>

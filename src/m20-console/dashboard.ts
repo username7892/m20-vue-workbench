@@ -20,7 +20,9 @@ export type DashboardTotals = Partial<TaskCounts & DetectionCounts & {
   objectRecords: number | null
 }>
 type DailyCounts = TaskCounts & DetectionCounts & { date: string; objects: number | null }
+type TaskSource = 'DEMO' | 'REAL' | 'UNKNOWN'
 interface DashboardTask {
+  source?: TaskSource
   id: string
   routeName: string
   status: string
@@ -87,6 +89,30 @@ function validTaskId(id: unknown): id is string {
 export const canOpenReport = (id: string) => validTaskId(id) && !/[/\\;?#%\u0000-\u001f\u007f]/.test(id)
 export const reportHref = (id: string) => `/api/tasks/${encodeURIComponent(id)}/report.html`
 export const dashboardTime = (value: string) => new Date(value).toLocaleString('zh-CN', { timeZone, hour12: false })
+
+export function recordTimeIssue(task: DashboardTask, generatedAt: string | null) {
+  const created = Date.parse(task.createdAt)
+  const finished = task.finishedAt ? Date.parse(task.finishedAt) : null
+  if (finished !== null && finished < created) return '结束早于创建'
+  if (!generatedAt) return ''
+  if (created > Date.parse(generatedAt)) return '创建晚于统计生成'
+  if (finished !== null && finished > Date.parse(generatedAt)) return '结束晚于统计生成'
+  return ''
+}
+
+export function taskSource(task: DashboardTask) {
+  // Older servers expose no source. A non-demo ID alone cannot establish a real run.
+  if (task.source === 'DEMO' || task.id.startsWith('demo-')) return '演示'
+  return task.source === 'REAL' ? '实机' : '来源待核实'
+}
+
+export function sourceBreakdown(tasks: DashboardTask[]) {
+  const counts = ['实机', '演示', '来源待核实'].map(label => {
+    const items = tasks.filter(task => taskSource(task) === label)
+    return label + ' ' + items.length + '（成功 ' + items.filter(task => task.status === 'SUCCEEDED').length + '）'
+  })
+  return counts.join(' · ')
+}
 
 const summaryLimit = 5
 export function taskSummary(tasks: TaskPage) {
@@ -178,7 +204,8 @@ function readTasks(raw: unknown, from: string, to: string, page: number, total?:
     const day = shanghaiToday(new Date(createdAt))
     if (day < from || day > to) return reject('任务创建日期不在查询范围内')
     seen.add(id)
-    items.push({ id, status, createdAt, routeName: routeName?.trim() || '', finishedAt: finishedAt ?? null, failureCode: failureCode ?? null })
+    const source = row.source === 'DEMO' || row.source === 'REAL' || row.source === 'UNKNOWN' ? row.source : undefined
+    items.push({ ...(source && { source }), id, status, createdAt, routeName: routeName?.trim() || '', finishedAt: finishedAt ?? null, failureCode: failureCode ?? null })
   }
   return { tasks: { page, size: raw.size, total, items } }
 }

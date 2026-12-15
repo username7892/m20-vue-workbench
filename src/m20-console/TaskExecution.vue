@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { chargingBlock, routeFeatureBlock } from './patrolReadiness'
+import { telemetryIssue } from './deviceDiagnostics'
 import { computed, inject, onBeforeUnmount, onMounted, onUnmounted, ref, watch } from 'vue'
 import { consoleKey } from './store'
 import { request, recordStart, recordStop, recordStatus, recordFiles, recordSync } from './api'
@@ -31,12 +33,13 @@ const confirmed = ref(false)
 const checkingPatrol = ref(false)
 const patrolError = ref('')
 const mapKey = computed(() => props.catalog?.activeId || '')
+const mapRevision = computed(() => props.catalog?.revisions?.[mapKey.value])
 const routeError = computed(() => store.routes.error || store.routeMaps.error || props.catalogError)
 const selectedRouteId = ref('')
 const serverPatrolRoute = ref('')
 const routeIssue = ref('')
 const eligibleRoutes = computed(() => store.routes.stale || store.routeMaps.stale ? []
-  : routesForMap(store.routes.data, store.routeMaps.data, mapKey.value))
+  : routesForMap(store.routes.data, store.routeMaps.data, mapKey.value, mapRevision.value))
 const selectedRoute = computed(() => eligibleRoutes.value.find(item => item.id === selectedRouteId.value))
 const dockMapId = computed(() => mode === 'CHARGE' ? selectedRoute.value?.points[0]?.mapId
   : props.focusDock ? selectedRoute.value?.points.at(-1)?.mapId : undefined)
@@ -109,6 +112,9 @@ function fresh(resource: { stale: boolean; updatedAt: number }) {
   return !resource.stale && resource.updatedAt > 0 && Date.now() - resource.updatedAt < 15000
 }
 function stateBlock() {
+  void store.now
+  const reading = telemetryIssue(store, Date.now())
+  if (reading) return reading
   const reason = scheduleReadBlock(store.schedule) || scheduleMotionBlock(store.schedule.data)
   if (reason) return reason
   if (!fresh(store.mapSession) || store.mapSession.data?.mapping !== false) return '请先核实建图已停止'
@@ -119,7 +125,7 @@ function stateBlock() {
   const robot = store.robot.data
   if (!fresh(store.robot) || !robot?.reachable || robot.stale || robot.hardwareEmergencyStop !== 0
     || !robot.navigationReady || !robot.localizationReady) return '请先核实实机连接、急停、导航和定位状态'
-  if (robot.chargeState !== 0) return '请核对实机充电状态'
+  if (robot.chargeState !== 0) return chargingBlock(robot.chargeState)
   return ''
 }
 function startBlock() {
@@ -128,7 +134,7 @@ function startBlock() {
   if (routeIssue.value) return routeIssue.value
   const route = selectedRoute.value
   if (!route?.points.length) return '请选择包含点位且地图已同步的路线'
-  const reason = stateBlock() || (mode === 'CHARGE' ? store.chargeBlock() : store.directBlock())
+  const reason = [routeFeatureBlock(route, verified.charge), stateBlock()].filter(Boolean).join('。') || (mode === 'CHARGE' ? store.chargeBlock() : store.directBlock())
   if (reason) return reason
   if (route.points.some(point => point.pointInfo === 3)) return '请在路线编辑中转换旧充电终点后重新核对'
   if (route.points.some(point => point.pointTask?.approachSpeed != null && point.pointTask.approachSpeed !== 1)) return '人员接近仅允许继承或低速'
@@ -140,9 +146,9 @@ function startBlock() {
   }
   return ''
 }
-const prerequisite = computed(() => { void store.now; return startBlock() })
+const prerequisite = computed(startBlock)
 const blocked = computed(() => prerequisite.value || (!confirmed.value ? '请确认现场安全条件' : ''))
-watch([selectedRouteId, customMotion, mapKey, () => selectedRoute.value?.version,
+watch([selectedRouteId, customMotion, mapKey, mapRevision, () => selectedRoute.value?.version,
   () => store.dockPreview?.revision, () => store.stopState.pending, prerequisite], () => {
   confirmed.value = false
 }, { flush: 'sync' })
@@ -152,8 +158,9 @@ async function launch() {
   const route = selectedRoute.value!
   const autonomous = !customMotion.value
   const key = mapKey.value
+  const revision = mapRevision.value
   const valid = store.beginOperation()
-  const current = () => mounted && valid() && confirmed.value && mapKey.value === key
+  const current = () => mounted && valid() && confirmed.value && mapKey.value === key && revision === mapRevision.value
     && selectedRoute.value?.id === route.id && selectedRoute.value?.version === route.version
     && autonomous === !customMotion.value && !startBlock()
   checkingPatrol.value = true
@@ -178,7 +185,7 @@ async function launch() {
     if (!current()) return
     confirmed.value = false
     await store.launch(route.id, mode, true, autonomous, {
-      dockCoordinateRevision: preview?.revision ?? dock?.revision, mapKey: key,
+      dockCoordinateRevision: preview?.revision ?? dock?.revision, mapKey: key, mapRevision: revision ?? undefined,
       routeVersion: route.version, faceRecordedDock: mode === 'PATROL',
     })
   } catch (reason) {
@@ -193,7 +200,7 @@ const taskControlsBlocked = computed(() => store.busy || checkingPatrol.value ||
 function resumeIssue() {
   const route = store.task.data?.route
   if (store.configuration.uncertain || store.settingsOperation.pending || store.settingsOperation.uncertain || store.pendingLaunch) return '存在待核对的操作'
-  if (!matchesRouteBinding(route, store.routeMaps.data, mapKey.value)
+  if (!matchesRouteBinding(route, store.routeMaps.data, mapKey.value, mapRevision.value)
     || !eligibleRoutes.value.some(r => r.id === route?.id && r.version === route.version)) return '任务路线或所属地图已变化'
   if (route?.points.some(p => p.pointTask?.action === 'CHARGE') && !verified.charge) return '当前后端未验证末点回充'
   return stateBlock()
@@ -202,6 +209,7 @@ const resumeBlock = computed(resumeIssue)
 async function act(action: TaskAction) {
   const task = store.task.data
   if (!task || taskControlsBlocked.value || (action === 'resume' && resumeIssue())) return
+  const revision = mapRevision.value
   const label = { pause: '暂停', resume: '继续', cancel: '取消' }[action]
   if (!window.confirm('确认' + label + '任务 ' + task.id + '？' + (action === 'resume' ? '\n继续任务可能产生机器人运动，请确认现场安全。' : ''))) return
   const valid = store.beginOperation()
@@ -213,10 +221,10 @@ async function act(action: TaskAction) {
       await Promise.all([store.refreshFresh(), props.refreshCatalog()])
       if (!mounted || !valid()) return
       const next = store.task.data
-      if (key !== mapKey.value || next?.id !== task.id || next.status !== 'PAUSED' || next.route.id !== task.route.id
+      if (key !== mapKey.value || revision !== mapRevision.value || next?.id !== task.id || next.status !== 'PAUSED' || next.route.id !== task.route.id
         || next.route.version !== task.route.version || !fresh(store.task) || resumeIssue()) throw new Error('任务、地图或路线已变化，请重新核对')
     }
-    if (mounted && valid()) await store.act(task.id, action)
+    if (mounted && valid()) await store.act(task.id, action, revision)
   } catch (reason) {
     if (mounted && valid()) patrolError.value = reason instanceof Error ? reason.message : String(reason)
   } finally { checkingPatrol.value = false }
@@ -304,7 +312,7 @@ onUnmounted(() => { if (recTimer) window.clearInterval(recTimer) })
         <label class="field">巡检地图 <strong>{{ catalog?.activeId || '未读取到活动地图' }}</strong></label>
         <label class="field">巡检路线<select :value="selectedRouteId" data-testid="route-select" :disabled="store.busy || !eligibleRoutes.length" @change="selectRoute(($event.target as HTMLSelectElement).value)"><option value="" disabled>{{ store.routes.loading || store.routeMaps.loading ? '正在读取路线…' : '请选择路线' }}</option><option v-for="route in eligibleRoutes" :key="route.id" :value="route.id">{{ route.name }} · v{{ route.version }}</option></select></label>
         <p v-if="routeIssue" class="error-text" role="alert">{{ routeIssue }}</p>
-        <p v-if="routeError" class="error-text">{{ routeError }}</p><p v-else-if="catalog?.activeId && !store.routes.loading && !store.routeMaps.loading && !eligibleRoutes.length" class="muted">当前地图暂无路线。可在路线编辑中创建路线或设置已有路线的所属地图。</p>
+        <p v-if="routeError" class="error-text">{{ routeError }}</p><p v-else-if="catalog?.activeId && !store.routes.loading && !store.routeMaps.loading && !eligibleRoutes.length" class="muted">当前地图没有匹配的路线。请核对路线版本、所属地图和地图修订，必要时重新绑定。</p>
         <label class="field">任务模式<select :value="mode" :disabled="store.busy || checkingPatrol" @change="selectMode(($event.target as HTMLSelectElement).value)"><option value="PATROL">避障巡检 · 整条路线</option><option value="CHARGE" :disabled="!verified.charge">一键充电 · 地图标定点</option></select></label>
         <label v-if="mode==='PATROL'" class="site-confirm"><input v-model="customMotion" data-testid="custom-motion" type="checkbox" :disabled="store.busy"><span>按点位参数执行<small>保留直线/楼梯、速度、姿态及朝向；不自动改成平地低速</small></span></label>
         <p class="hint">{{ verified.charge ? '充电使用当前地图已核对的接近点。' : '当前后端未验证回桩充电，暂不开放。' }}</p>

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, inject, ref, watch } from 'vue'
+import { telemetryIssue } from './deviceDiagnostics'
 import { consoleKey } from './store'
 
 const store = inject(consoleKey)!
@@ -8,7 +9,10 @@ const checking = ref(false)
 const lastIdleKey = ref('')
 const message = ref('')
 const canCheck = computed(() => !checking.value && !!pending.value && store.canCheckLaunch(pending.value.key))
-const canDismiss = computed(() => canCheck.value && pending.value?.key === lastIdleKey.value
+const reviewIssue = computed(() => store.launchTargetChanged()
+  ? '设备、后端标识或版本已变化，请在原部署核对未决请求。'
+  : telemetryIssue(store, store.now))
+const canDismiss = computed(() => !reviewIssue.value && canCheck.value && pending.value?.key === lastIdleKey.value
   && !store.task.stale && store.task.data === null && store.now - store.task.updatedAt < 15000)
 watch(() => pending.value?.key, () => {
   lastIdleKey.value = ''
@@ -55,6 +59,7 @@ async function dismiss() {
     <template v-if="pending">
       <strong>{{ store.busy ? '正在等待启动结果' : '启动结果待核对' }}</strong>
       <span>{{ pending.mode }} · {{ pending.routeId }} · 请求号 {{ pending.key }}</span>
+      <span v-if="reviewIssue" role="status">{{ reviewIssue }}</span>
       <span>尚未验证原请求去重能力，已禁用重发。</span>
       <button type="button" :disabled="!canCheck" @click="review">
         {{ checking ? '正在核对任务状态…' : '核对任务状态（只读）' }}

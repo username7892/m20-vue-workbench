@@ -23,7 +23,7 @@ def map_revision(directory):
     for name in ('occ_grid.pgm', 'occ_grid.yaml', 'full_cloud.pcd'):
         try:
             info = os.stat(os.path.join(directory, name))
-            parts.append(str(info.st_mtime_ns) + ':' + str(info.st_size))
+            parts.append(f'{info.st_mtime_ns}:{info.st_size}:{info.st_ctime_ns}:{info.st_ino}')
         except OSError:
             parts.append('-')
     return '.'.join(parts)

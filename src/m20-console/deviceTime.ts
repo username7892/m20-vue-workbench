@@ -21,6 +21,18 @@ export function deviceTimeText(value: unknown, now: number): string {
   return Number.isFinite(time) && time <= now + futureTolerance ? beijing.format(time) : '时间待核对'
 }
 
+// This includes network delay. It is evidence for calibration, never a clock correction.
+export function receiptDelta(value: unknown, received: number) {
+  const time = deviceTime(value)
+  if (!Number.isFinite(time) || !Number.isFinite(received) || received <= 0) return '无法计算'
+  const delta = received - time
+  const magnitude = Math.abs(delta)
+  const text = magnitude < 1000 ? magnitude + ' 毫秒'
+    : magnitude < 86400000 ? (magnitude / 1000).toFixed(1) + ' 秒'
+    : Math.floor(magnitude / 86400000) + ' 天 ' + Math.floor(magnitude / 3600000 % 24) + ' 小时'
+  return (delta < 0 ? '−' : '') + text
+}
+
 export function pageTimeText(value: number): string {
   return value > 0 && Number.isFinite(value) ? beijing.format(value) : '未提供'
 }

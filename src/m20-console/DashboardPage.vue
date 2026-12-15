@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { ArrowRight, ChevronDown, ExternalLink, RefreshCw } from 'lucide-vue-next'
-import { canOpenReport, dashboardTime, recordStatus, reportHref, statusText, taskSummary } from './dashboard'
+import { taskSource, sourceBreakdown, canOpenReport, dashboardTime, recordTimeIssue, recordStatus, reportHref, statusText, taskSummary } from './dashboard'
 import { useDashboardQuery, type AppliedRange } from './useDashboardQuery'
 import { sectionUrl } from '../workbench/workbenchNavigation'
 import { legacyAvailable } from './capabilities'
@@ -21,6 +21,16 @@ const toolsOpen = ref(false)
 const playback = legacyAvailable('/#playback')
 const evidence = legacyAvailable('/evidence-files.html')
 const tasks = computed(() => data.value?.tasks)
+const demoCount = computed(() => tasks.value?.items.filter(task => taskSource(task) === '演示').length ?? 0)
+const complete = computed(() => tasks.value?.page === 0 && tasks.value.items.length === tasks.value.total
+  && tasks.value.total === data.value?.totals.tasks)
+const alertDays = computed(() => data.value?.daily?.map(day => ({
+  date: day.date, count: props.metric === 'helmet' ? day.noHelmet : day.rfidAbnormal,
+})).filter(day => day.count !== null && day.count > 0))
+const timeIssues = computed(() => {
+  const generated = data.value?.generatedAt ?? null
+  return new Map(tasks.value?.items.map(task => [task.id, recordTimeIssue(task, generated)] as const).filter(([, reason]) => reason))
+})
 const pageCount = computed(() => tasks.value ? Math.ceil(tasks.value.total / tasks.value.size) : 0)
 const summary = computed(() => tasks.value ? taskSummary(tasks.value) : [])
 const maxTasks = computed(() => Math.max(1, ...data.value?.daily?.map(day => day.tasks) ?? []))
@@ -32,8 +42,8 @@ function count(value: number | null | undefined) {
   return value === null ? '暂无数据' : value.toLocaleString('zh-CN')
 }
 
-function destination(id: string, metric?: string) {
-  const { from, to } = data.value!
+function destination(id: string, metric?: string, range: {from:string;to:string} = data.value!) {
+  const { from, to } = range
   const options = { from, to, metric }
   const href = sectionUrl(props.href, id, options).href
   function follow(event: MouseEvent) {
@@ -51,7 +61,7 @@ const metrics = computed(() => {
   ] as const
   const items = [
     {
-      id: 'tasks', label: '巡检任务', value: t.tasks, unit: '次',
+      id: 'tasks', label: '巡检任务（全部来源）', value: t.tasks, unit: '次',
       message: taskCountConflict ? '任务数量待核对' : '',
       hint: taskCountConflict ? '统计与任务列表总数不一致' : breakdown
         .filter(([label, value]) => label !== '其他' || value !== 0)
@@ -165,6 +175,15 @@ watch([() => props.view, () => props.metric, () => Boolean(data.value)], ([view,
         <span data-testid="displayed-range">当前展示：{{ data.from }} 至 {{ data.to }}</span>
         <span>{{ data.generatedAt ? '生成于 ' + dashboardTime(data.generatedAt) : '生成时间未知' }}</span>
       </div>
+      <p v-if="view !== 'alerts' && tasks?.items.length" class="dashboard-muted" data-testid="source-count">
+        {{ complete ? '所选日期' : '仅本页' }} · {{ sourceBreakdown(tasks.items) }}
+        <span v-if="!complete"> · 分页数据无法推算全期来源</span>
+      </p>
+      <p v-if="demoCount" role="status" class="dashboard-warning" data-testid="demo-count">
+        本页含 {{ demoCount }} 条演示任务，服务汇总包含演示数据，不能用于实机验收。
+      </p>
+      <p v-if="data.totals.active" class="dashboard-warning">所选日期中有 {{ data.totals.active }} 条记录为进行中或暂停。当前运行状态请以工作台实时任务为准。</p>
+      <p v-if="timeIssues.size" role="status" class="warning" data-testid="record-time-warning">本页有 {{ timeIssues.size }} 条任务时间异常，已保留原时间，请核对服务和设备时钟。</p>
       <section v-if="view !== 'records'" class="dashboard-metrics" :aria-label="overview ? '统计概览' : '历史异常统计'">
         <component v-for="item in metrics" :key="item.id" :is="item.link ? 'a' : 'article'" v-bind="item.link || {}"
           :data-testid="'metric-' + item.id" class="dashboard-card"
@@ -175,14 +194,32 @@ watch([() => props.view, () => props.metric, () => Boolean(data.value)], ([view,
           </div>
           <p>{{ item.hint }}</p>
           <span v-if="item.link" class="metric-action">查看同期告警统计 <ArrowRight :size="15" aria-hidden="true" /></span>
+          <a v-if="view === 'alerts' && !item.targeted && typeof item.value === 'number' && item.value > 0"
+            class="metric-action" :data-testid="'inspect-' + item.id" v-bind="destination('alerts', item.id)">按天核对相关记录</a>
           <span v-if="item.targeted" class="metric-action">当前查看 · {{ item.label }}</span>
         </component>
+      </section>
+
+      <section v-if="view === 'alerts' && metric" class="dashboard-section" data-testid="alert-days">
+        <h3>{{ metric === 'helmet' ? '未戴头盔轨迹' : 'RFID 异常记录' }} · 按天核对</h3>
+        <p v-if="!alertDays" class="dashboard-warning">每日统计不可用，请刷新核对。</p>
+        <template v-else-if="alertDays.length">
+          <p class="dashboard-muted">当前接口仅提供汇总。下列链接按任务创建日期查询，不能据此判定告警所属任务或点位。</p>
+          <div class="dashboard-table"><table>
+            <thead><tr><th>日期</th><th>异常条数</th><th>核对入口</th></tr></thead>
+            <tbody><tr v-for="day in alertDays" :key="day.date">
+              <td>{{ day.date }}</td><td>{{ day.count }}</td>
+              <td><a data-testid="alert-records" v-bind="destination('records', undefined, {from:day.date,to:day.date})">查看当天巡检记录</a></td>
+            </tr></tbody>
+          </table></div>
+        </template>
+        <p v-else>{{ metrics.find(item => item.targeted)?.value === 0 ? '所选日期没有这类异常。' : '没有可供核对的每日明细。' }}</p>
       </section>
 
       <div v-if="view !== 'records'" class="dashboard-charts">
         <section v-if="overview" class="dashboard-section">
           <h3>每日巡检趋势</h3>
-          <p class="dashboard-muted">按任务创建日期统计，状态取当前查询结果</p>
+          <p class="dashboard-muted">全部来源，按任务创建日期统计，包含演示和来源待核实的任务</p>
           <p v-if="!data.daily" class="dashboard-warning">每日趋势数据异常</p>
           <p v-else-if="!data.daily.length">暂无每日趋势数据</p>
           <template v-else>
@@ -234,7 +271,7 @@ watch([() => props.view, () => props.metric, () => Boolean(data.value)], ([view,
         <ul v-else class="summary-list">
           <li v-for="task in summary" :key="task.id" data-testid="summary-row">
             <time :datetime="task.createdAt">{{ dashboardTime(task.createdAt) }}</time>
-            <span class="summary-name">{{ task.routeName || '未命名路线' }}</span>
+            <span class="summary-name"><b>{{ taskSource(task) }} · </b>{{ task.routeName || '未命名路线' }}<small v-if="timeIssues.has(task.id)"> · {{ timeIssues.get(task.id) }}</small></span>
             <span class="dashboard-status" :data-status="task.status">{{ statusText(task.status) }}</span>
           </li>
         </ul>
@@ -249,15 +286,15 @@ watch([() => props.view, () => props.metric, () => Boolean(data.value)], ([view,
         <div v-else class="dashboard-table record-table"><table>
           <thead><tr><th>路线 / 任务编号</th><th>状态</th><th>创建时间</th><th>结束时间</th><th>失败码</th><th>报告</th></tr></thead>
           <tbody><tr v-for="task in tasks.items" :key="task.id">
-            <td>{{ task.routeName || '未命名路线' }}<small class="dashboard-task-id">{{ task.id }}</small></td>
+            <td><b>{{ taskSource(task) }} · </b>{{ task.routeName || '未命名路线' }}<small class="dashboard-task-id">{{ task.id }}</small></td>
             <td><span class="dashboard-status" :data-status="['SUCCEEDED','FAILED','RUNNING','PAUSED'].includes(task.status) ? task.status : undefined">{{ recordStatus(task.status) }}</span></td>
-            <td><span class="record-label">创建时间</span><time :datetime="task.createdAt">{{ dashboardTime(task.createdAt) }}</time></td>
+            <td><span class="record-label">创建时间</span><time :datetime="task.createdAt" :title="task.createdAt">{{ dashboardTime(task.createdAt) }}</time><small v-if="timeIssues.has(task.id)" class="warning">{{ timeIssues.get(task.id) }}</small></td>
             <td><span class="record-label">结束时间</span><time v-if="task.finishedAt" :datetime="task.finishedAt">{{ dashboardTime(task.finishedAt) }}</time><template v-else>—</template></td>
             <td><span class="record-label">失败码</span>{{ task.failureCode || '—' }}</td>
             <td>
               <a v-if="canOpenReport(task.id)" data-testid="task-report" :href="reportHref(task.id)" target="_blank"
-                rel="noopener noreferrer" :aria-label="'查看任务 ' + task.id + ' 的报告（新标签页）'">
-                查看报告 <ExternalLink :size="14" aria-hidden="true" />
+                rel="noopener noreferrer" :aria-label="'查看' + taskSource(task) + '任务 ' + task.id + ' 的报告（新标签页）'">
+                {{ taskSource(task) === '演示' ? '查看演示报告' : '查看报告' }} <ExternalLink :size="14" aria-hidden="true" />
               </a>
               <span v-else class="dashboard-muted">报告链接不可用，请核对任务编号</span>
             </td>

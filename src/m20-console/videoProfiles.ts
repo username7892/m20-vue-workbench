@@ -14,6 +14,7 @@ export function validateMediaUrl(value: string, base = location.href): string {
     const url = new URL(value.trim(), base)
     if (url.username || url.password || [...url.searchParams.keys(), ...new URLSearchParams(url.hash.slice(1)).keys()].some(key => /token|auth|pass|secret|credential|signature|(^|[_-])(key|sig)($|[_-])/i.test(key))) return 'URL 不得包含账号、密码或令牌等凭据；请使用媒体服务的安全登录机制'
     if (new URL(base).protocol === 'https:' && url.protocol === 'http:') return '当前为 HTTPS 页面，不能播放 HTTP 混合内容；请配置 HTTPS 媒体服务'
+    if (url.origin !== new URL(base).origin) return '请使用当前工作台的同源视频地址，例如 /media/camera-front/'
     return ''
   } catch { return '视频 URL 无效，请填写 HTTP(S) 播放地址' }
 }
@@ -41,6 +42,18 @@ export function saveProfiles(profiles: VideoProfiles, storage: Pick<Storage,'set
   catch { throw new Error('浏览器存储不可用，配置未保存；请检查浏览器存储权限') }
 }
 
+// Migrate previously saved GOS camera URLs in memory without changing storage.
+function savedAddress(address: string) {
+  if (!address) return ''
+  const url = new URL(address, location.href)
+  if (url.username || url.password || ![location.hostname, '10.21.31.104', '172.20.21.2'].includes(url.hostname)) return address
+  const vendor = /^\/vendor-(front|rear)\.html$/.exec(url.pathname)
+  if (url.port === '8080' && vendor) return '/media/camera-' + vendor[1] + '/' + url.search
+  const channel = /^\/(camera-(?:front|rear|lowlight)(?:-detected)?)\/?$/.exec(url.pathname)
+  if (url.port === '8889' && channel) return '/media/' + channel[1] + '/' + url.search
+  return address
+}
+
 export function readProfiles(storage?: Pick<Storage,'getItem'>): { profiles: VideoProfiles; route: VideoRoute; error: string } {
   try {
     const value: unknown = JSON.parse((storage || localStorage).getItem(videoProfileKey) || 'null')
@@ -51,8 +64,10 @@ export function readProfiles(storage?: Pick<Storage,'getItem'>): { profiles: Vid
       const profile = (value as Record<string,unknown>)[route]
       if (!profile || typeof profile !== 'object' || Array.isArray(profile)) throw new Error()
       for (const [id, setting] of Object.entries(profile)) {
-        if (!setting || typeof setting.url !== 'string' || !['frame','mjpeg'].includes(setting.kind) || validateMediaUrl(setting.url)) throw new Error()
-        profiles[route][id] = {url:setting.url,kind:setting.kind}
+        if (!setting || typeof setting.url !== 'string' || !['frame','mjpeg'].includes(setting.kind)) throw new Error()
+        const url = savedAddress(setting.url)
+        if (validateMediaUrl(url)) throw new Error()
+        profiles[route][id] = { url, kind: setting.kind }
       }
     }
     const selected = (value as Record<string,unknown>).route

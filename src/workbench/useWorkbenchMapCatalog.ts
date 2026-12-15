@@ -5,6 +5,7 @@ import { createPoller } from '../m20-console/polling'
 export interface WorkbenchMapCatalog {
   activeId: string | null
   maps: string[]
+  revisions?: Record<string, string | null>
 }
 
 export function useWorkbenchMapCatalog(enabled: Ref<boolean>) {

@@ -4,7 +4,7 @@ export const m20Views = Object.freeze({
   robots: 'robots', rfid: 'rfid', personnel: 'personnel',
 })
 const localViews = new Set(['workbench', 'video', 'tasks', 'simulation-tasks', 'settings', 'simulation'])
-const ownedKeys = ['view', 'route', 'run', 'edit', 'focus', 'mode', 'panel', 'from', 'to', 'metric']
+const ownedKeys = ['view', 'route', 'run', 'edit', 'focus', 'mode', 'panel', 'from', 'to', 'metric', 'returnView']
 
 export function isDashboardView(view) {
   return view === 'overview' || view === 'records' || view === 'alerts'
@@ -31,7 +31,7 @@ function alertMetric(view, metric) {
   return view === 'alerts' && (metric === 'helmet' || metric === 'rfid') ? metric : ''
 }
 
-export function sectionUrl(href, id, { editorId, mode, panel, focus, from, to, metric } = {}) {
+export function sectionUrl(href, id, { editorId, mode, panel, focus, from, to, metric, returnView } = {}) {
   const url = new URL(href)
   const query = url.searchParams
   for (const key of ownedKeys) query.delete(key)
@@ -43,6 +43,7 @@ export function sectionUrl(href, id, { editorId, mode, panel, focus, from, to, m
     if (alertMetric(id, metric)) query.set('metric', metric)
   }
   if (editorId && ['m20-tasks', 'tasks', 'simulation-tasks'].includes(id)) query.set('route', editorId)
+  if (id === 'video' && returnView === 'simulation') query.set('returnView', 'simulation')
   if (id === 'video' && focus === 'detection') query.set('focus', focus)
   if (id === 'm20-tasks') {
     query.set('run', '1')
@@ -77,6 +78,7 @@ export function readSection(href) {
     href: url.href, view, editorId: ['m20-tasks', 'tasks', 'simulation-tasks'].includes(view) ? query.get('route') || '' : '',
     from: hasRange ? query.get('from') ?? '' : null, to: hasRange ? query.get('to') ?? '' : null, metric,
     focusDock: dock, panel: dock ? '' : panel, mode: !dock && !panel && charge ? 'CHARGE' : 'PATROL',
+    returnView: view === 'video' && query.get('returnView') === 'simulation' ? 'simulation' : 'workbench',
     detection: view === 'video' && query.get('focus') === 'detection',
     conflict: conflict ? '链接同时指定了多种操作，已优先打开' + (dock ? '桩位核对' : panel === 'schedule' ? '周期计划' : '路线编辑') + '。请重新核对。' : '',
   }

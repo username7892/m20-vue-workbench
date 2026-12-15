@@ -4,6 +4,7 @@ import { consoleKey } from './store'
 import { legacyAvailable } from './capabilities'
 import { legacyHref } from './legacy'
 import DeviceDiagnostics from './DeviceDiagnostics.vue'
+import GosReadings from './GosReadings.vue'
 import RfidResults from './RfidResults.vue'
 import RfidScanner from './RfidScanner.vue'
 import SettingsForm from './SettingsForm.vue'
@@ -39,6 +40,7 @@ const awaitingResult = computed(() => {
 <template>
   <DeviceDiagnostics v-if="kind === 'sensors'" :now="now">
     <SettingsReview :kind="kind" :now="now" @review="emit('review', $event)" />
+    <GosReadings />
   </DeviceDiagnostics>
   <div v-else class="settings-content" :class="{ 'settings-content--rfid': kind === 'rfid' }">
     <SettingsReview :kind="kind" :now="now" @review="emit('review', $event)" @locate="form?.focusReload()" />

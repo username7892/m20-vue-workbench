@@ -57,7 +57,7 @@ test('retains M20 task headers, personnel sessions and form uploads', async t =>
   assert.match(forwarded.body, /synthetic file/)
 })
 
-test('forwards media and detection origins and redirects only known legacy pages', async t => {
+test('forwards media and detection origins and proxies only known legacy pages', async t => {
   const backend = await listen(t, (req, res) => {
     res.setHeader('Content-Type', 'multipart/x-mixed-replace; boundary=fixture')
     res.end(req.url)
@@ -70,12 +70,13 @@ test('forwards media and detection origins and redirects only known legacy pages
   const preview = await fetch(`${origin}/api/m20-detection/preview`, { method: 'PUT', headers: { Origin: origin } })
   assert.equal(await preview.text(), 'PUT /preview')
   const legacy = await fetch(`${origin}/legacy-open/evidence-files.html?example=1`, { redirect: 'manual' })
-  assert.equal(legacy.status, 302)
-  assert.equal(legacy.headers.get('location'), `${backend}/evidence-files.html?example=1`)
+  assert.equal(legacy.status, 200)
+  assert.equal(await legacy.text(), '/evidence-files.html?example=1')
   const lan = await platform(t, { M20_BACKEND_URL: backend, M20_LISTEN_HOST: '172.20.21.2' })
   const lanLegacy = await fetch(`${lan}/legacy-open/internal.html?tab=map`, { redirect: 'manual' })
-  assert.equal(lanLegacy.status, 302)
-  assert.equal(lanLegacy.headers.get('location'), `http://172.20.21.2:${new URL(backend).port}/internal.html?tab=map`)
+  assert.equal(lanLegacy.status, 200)
+  assert.equal(await lanLegacy.text(), '/internal.html?tab=map')
+  assert.equal(await (await fetch(origin + '/legacy-open/app.js')).text(), '/app.js')
   const lanApi = await fetch(`${lan}/api/system/health`)
   assert.equal(await lanApi.text(), '/api/system/health')
   const denied = await fetch(`${origin}/legacy-open//elsewhere`, { redirect: 'manual' })
@@ -94,4 +95,72 @@ test('reports absent configuration and rejects unrelated routes and cross-site w
   assert.equal((await fetch(`${origin}/api/tasks`, { method: 'DELETE' })).status, 405)
   const crossSiteWrite = await fetch(`${origin}/api/tasks`, { method: 'POST', headers: { Origin: 'https://invalid.example' } })
   assert.equal(crossSiteWrite.status, 403)
+})
+
+test('additional GOS readings are read-only', async t => {
+  const backend = await listen(t, (req, res) => res.end(req.url))
+  const origin = await platform(t, { M20_BACKEND_URL: backend })
+  for (const path of ['recognition-mode', 'detection-input', 'detection-execution', 'detections/diagnostics', 'detections/recording', 'rfid/recording']) {
+    assert.equal(await (await fetch(origin + '/api/' + path)).text(), '/api/' + path)
+    assert.equal((await fetch(origin + '/api/' + path, { method: 'POST', headers: { Origin: origin } })).status, 405)
+  }
+})
+
+test('GOS camera catalogs never send browsers to the internal servers', async t => {
+  const backend = await listen(t, (req, res) => res.end(JSON.stringify(req.url === '/api/system/video'
+    ? { enabled: true, cameras: [{ id: 'front', playerUrl: 'http://device:8080/vendor-front.html?muted=true' }] }
+    : { webrtcUrls: { rear: 'http://device:8889/camera-rear-detected', front: 'http://other.invalid/unknown' },
+      webrtcRawUrls: { rear: 'http://device:8889/camera-rear/' }, streamUrls: { front: '/api/detection/front/video' } })))
+  const origin = await platform(t, { M20_BACKEND_URL: backend, M20_LOWLIGHT_WEBRTC_ORIGIN: backend })
+  for (const prefix of ['/api', '/api/m20']) {
+    const video = await (await fetch(origin + prefix + '/system/video')).json()
+    assert.deepEqual(video.cameras.map(camera => camera.playerUrl), ['/media/camera-front/?muted=true', '/media/camera-lowlight/'])
+    const streams = await (await fetch(origin + prefix + '/detections')).json()
+    assert.deepEqual(streams.webrtcUrls, { rear: '/media/camera-rear-detected/', front: '' })
+    assert.equal(streams.webrtcRawUrls.rear, '/media/camera-rear/')
+    assert.equal(streams.streamUrls.front, '/api/detection/front/video')
+  }
+})
+
+test('media player and WHEP session stay on the workbench with no console credentials', async t => {
+  const media = await listen(t, (req, res) => {
+    if (req.headers.authorization || req.headers.cookie) return res.writeHead(403).end()
+    if (req.method === 'POST') res.writeHead(201, { Location: req.url.includes('rear') ? 'http://other.invalid/' : '/camera-front/whep/session-1' })
+    res.end(req.method + ' ' + req.url)
+  })
+  const origin = await platform(t, { M20_WEBRTC_ORIGIN: media })
+  const headers = { Origin: origin, Authorization: 'Bearer test', Cookie: 'm20_media_session=private' }
+  const path = origin + '/media/camera-front/'
+  assert.equal(await (await fetch(path, { headers })).text(), 'GET /camera-front/')
+  assert.equal(await (await fetch(path + 'reader.js')).text(), 'GET /camera-front/reader.js')
+  assert.equal(await (await fetch(path + 'whep', { method: 'OPTIONS' })).text(), 'OPTIONS /camera-front/whep')
+  const offer = await fetch(path + 'whep', { method: 'POST', body: 'fixture', headers })
+  assert.equal(offer.status, 201)
+  const session = offer.headers.get('location')
+  assert.equal(session, '/media/camera-front/whep/session-1')
+  for (const method of ['PATCH', 'DELETE']) {
+    assert.equal(await (await fetch(origin + session, { method, headers })).text(), method + ' /camera-front/whep/session-1')
+  }
+  assert.equal((await fetch(origin + '/media/camera-rear/whep', { method: 'POST', headers })).status, 502)
+  assert.equal((await fetch(path + 'whep', { method: 'POST', headers: { Origin: 'http://other.invalid' } })).status, 403)
+  assert.equal((await fetch(path + 'whep')).status, 405)
+  assert.equal((await fetch(origin + '/media/unknown/')).status, 404)
+})
+
+test('native cloud data and denial responses never use the file fallback', async t => {
+  const api = await listen(t, (req, res) => {
+    if (req.url.endsWith('/denied')) return res.writeHead(403).end()
+    res.end(req.url)
+  })
+  const origin = await platform(t, { M20_BACKEND_URL: api, M20_ODOM_SSH_HOST:'test@fixture.invalid' })
+  assert.equal(await (await fetch(origin+'/api/map/point-cloud/map1')).text(), '/api/map/point-cloud/map1')
+  assert.equal((await fetch(origin+'/api/map/point-cloud/denied')).status, 403)
+  assert.equal((await fetch(origin+'/api/map/point-cloud/map%2Fbad')).status, 400)
+})
+
+test('Jetson source status remains same-origin and separate from personnel credentials', async t => {
+  const api = await listen(t, (req, res) => res.end(JSON.stringify([req.url,req.headers.cookie,req.headers.authorization])))
+  const origin = await platform(t,{M20_DETECTION_URL:api})
+  const status = await fetch(origin+'/api/m20-detection/source',{headers:{Authorization:'test', Cookie:'m20_detection_session=private'}})
+  assert.deepEqual(await status.json(),['/source',null,null])
 })

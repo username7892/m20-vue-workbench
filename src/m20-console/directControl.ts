@@ -1,5 +1,6 @@
 import { reactive, shallowRef, watch } from 'vue'
 import { HttpError, request, requestId } from './api'
+import { telemetryIssue } from './deviceDiagnostics'
 import { verified, scheduleReadBlock } from './capabilities'
 import { scheduleMotionBlock } from './patrolSchedule'
 import { mapSignature, validMap, type RelocationPose } from './mapPose'
@@ -8,7 +9,7 @@ import type { Health,Robot,Task,MapMetadata,MapOption,MapSession,PatrolSchedule 
 
 interface Context {
   health:Resource<Health>; robot:Resource<Robot>; task:Resource<Task>; map:Resource<MapMetadata>; maps:Resource<MapOption[]>
-  busy:boolean; pendingLaunch:unknown; settingsOperation:{pending:boolean;uncertain:boolean}
+  now:number; busy:boolean; pendingLaunch:unknown; settingsOperation:{pending:boolean;uncertain:boolean}
   mapSession?:Resource<MapSession>;schedule?:Resource<PatrolSchedule>;configuration?:{uncertain:boolean}
   refreshFresh?:()=>Promise<void>
   picking: boolean
@@ -54,7 +55,7 @@ export function createDirectControl(context:Context,disposed:()=>boolean) {
     const robot=context.robot.data
     if(!notice||disposed()||operation.pending||context.busy||!fresh(context.robot)||!fresh(context.maps)
       ||context.robot.updatedAt<=notice.after||context.maps.updatedAt<=notice.after
-      ||!robot?.reachable||robot.stale||!robot.localizationReady)return
+      ||telemetryIssue(context, Date.now())||!robot?.localizationReady)return
     const active=context.maps.data?.filter(map=>map.active) ?? []
     if(active.length!==1||active[0]!.id!==notice.mapId)return
     operation.error=''
@@ -65,8 +66,10 @@ export function createDirectControl(context:Context,disposed:()=>boolean) {
     if(context.busy||operation.pending)return '正在等待控制请求结果'
     if(!ignoreUncertain&&operation.uncertain)return '上一直接控制结果未确认，请先现场核对'
     if(context.configuration?.uncertain)return '上次配置保存结果未知，请核对'
-    if(!fresh(context.health)||context.health.data?.status!=='UP'||!context.health.data.controlEnabled)return '服务未就绪或控制开关未开启'
-    if(!fresh(context.robot)||!context.robot.data?.reachable||context.robot.data.stale)return '机器人状态不可用或已陈旧'
+    void context.now
+    const reading = telemetryIssue(context, Date.now())
+    if(reading)return reading
+    if(context.health.data?.controlEnabled !== true)return '服务未就绪或控制开关未开启'
     if(!ignoreUncertain && !allowMapping) {
       if (!context.schedule) return '周期计划状态未知，请刷新'
       const reason=scheduleReadBlock(context.schedule)

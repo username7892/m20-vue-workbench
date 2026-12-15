@@ -78,7 +78,7 @@ export function simulationRouter() {
     if (req.method !== 'GET') return res.status(405).json({ error: '本地预览只读，请到「仿真测试」操作模拟设备' })
     next()
   })
-  api.get('/workbench/maps', (_, res) => res.json({ activeId: id, maps: [id] }))
+  api.get('/workbench/maps', (_, res) => res.json({ activeId: id, maps: [id], revisions: { [id]: 'sim-1' } }))
   api.get('/workbench/maps/' + id + '/grid', (_, res) => res.json(assets.grid))
   api.get('/workbench/maps/' + id + '/cloud', (_, res) => res.type('bin').send(assets.cloud))
   api.get('/workbench/odom', (_, res) => {

@@ -182,6 +182,8 @@
   box-shadow: 0 20px 60px #0005;
 }
 
+.repair-preview { height: clamp(150px, 28vh, 280px); position: relative; margin-block: 10px; overflow: hidden; border: 1px solid var(--line); }
+.repair-preview :deep(canvas) { width: 100%; height: 100%; display: block; }
 .task-dialog::backdrop { background: #06101bb3; }
 .task-dialog-heading { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 14px; }
 .task-close { padding: 4px; min-width: 30px; min-height: 30px; }
@@ -230,3 +232,20 @@
   .task-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .task-filters { padding-inline: 10px; }
 }
+
+.task-dialog-text.task-error { color: var(--danger); }
+.inspection-tasks :deep(.configuration-feedback) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 12px;
+  margin-block-end: 10px;
+  color: var(--text);
+  background: var(--danger-surface);
+  font-size: .85rem;
+  overflow-wrap: anywhere;
+}
+.inspection-tasks :deep(.configuration-feedback details) { flex-basis: 100%; min-width: 0; }
+.inspection-tasks :deep(.configuration-feedback pre) { max-height: 24vh; overflow: auto; white-space: pre-wrap; }
+.inspection-tasks :deep(.configuration-feedback button) { padding: 6px; border: 1px solid var(--line); border-radius: 5px; }

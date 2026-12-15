@@ -1,4 +1,6 @@
 <script setup>
+import { routeFeatureBlock } from '../m20-console/patrolReadiness'
+import { verified } from '../m20-console/capabilities'
 import PendingLaunchReview from '../m20-console/PendingLaunchReview.vue'
 import { computed, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
 
@@ -22,13 +24,14 @@ const props = defineProps({
   relocationStatus: Object,
   relocationBlock: String,
   routeStatus: String,
+  reviewRoute: Object,
   patrol: Object,
   patrolPreflight: Object,
   mappingControls: Object,
 })
 
 const emit = defineEmits([
-  'map-change', 'route-change', 'configure-routes', 'pick-pose', 'confirm-pose', 'start-route', 'stop-route',
+  'map-change', 'route-change', 'configure-routes', 'review-route', 'pick-pose', 'confirm-pose', 'start-route', 'stop-route',
   'start-map', 'save-map', 'move', 'release', 'live-destination', 'live-tab', 'review-operation', 'patrol-control',
   'apply-saved-map', 'release-map-operation', 'refresh-map-status',
   'patrol-action', 'refresh-patrol',
@@ -64,6 +67,8 @@ const canPick = computed(() => Boolean(props.mapId) && !workLocked.value && (pro
 const validCandidate = computed(() => Boolean(props.candidate
   && [props.candidate.x, props.candidate.y, props.candidate.yaw].every(Number.isFinite)))
 const canConfirm = computed(() => (props.archivePreview || props.connected) && !props.emergency && canPick.value && validCandidate.value)
+const routeWarning = computed(() => props.patrol && props.routeId
+  ? routeFeatureBlock(props.routes.find(item => item.id === props.routeId), verified.charge) : '')
 const canStartRoute = computed(() => props.connected && props.localized && Boolean(props.mapId && props.routeId)
   && !workLocked.value && !props.picking && !props.emergency && !props.navigationDisabled && !props.archivePreview)
 const canStartMapping = computed(() => props.connected && !props.emergency && !workLocked.value && !props.archivePreview)
@@ -324,10 +329,13 @@ onBeforeUnmount(() => {
             </div>
             <select :id="`${deckId}-route`" :value="routeId" :disabled="!routes.length || patrol?.busy || !!patrol?.active"
               @change="emit('route-change', $event.target.value)">
-              <option value="">{{ routes.length ? '请选择巡检路线' : routeStatus || '当前地图暂无路线' }}</option>
+              <option value="">{{ routes.length ? '请选择巡检路线' : routeStatus ? '请核对路线状态' : '当前地图暂无路线' }}</option>
               <option v-for="item in routes" :key="item.id" :value="item.id">{{ item.name }}</option>
             </select>
-            <p v-if="routeStatus && routes.length" class="deck-hint" role="status">{{ routeStatus }}</p>
+            <p v-if="routeWarning && patrolPreflight?.reason !== routeWarning" class="deck-hint" role="status">{{ routeWarning }}</p>
+            <p v-if="routeStatus" class="deck-hint" role="status">{{ routeStatus }}</p>
+            <button v-if="reviewRoute" type="button" class="deck-btn" :title="reviewRoute.name"
+              @click="emit('review-route', reviewRoute.id)">核对待同步路线</button>
           </div>
         </div>
         <section v-if="activeTask" class="deck-block patrol-active" aria-label="当前巡检" data-testid="patrol-active">
@@ -438,7 +446,7 @@ onBeforeUnmount(() => {
         <div class="deck-route-field">
           <div class="deck-route-heading">
             <label :for="`${deckId}-route`">选择巡检路线</label>
-            <button type="button" class="deck-btn deck-route-configure" @click="emit('configure-routes')">配置巡检路线</button>
+            <button type="button" class="deck-btn deck-route-configure" @click="emit('configure-routes')">配置仿真路线</button>
           </div>
           <select :id="`${deckId}-route`" :value="routeId" :disabled="workLocked || !routes.length"
             @change="emit('route-change', $event.target.value)">
@@ -564,7 +572,9 @@ onBeforeUnmount(() => {
   background: var(--accent-fill);
   color: var(--deck-accent);
 }
-.deck-body, .deck-fields, .deck-block { display: grid; gap: 8px; }
+.deck-body, .deck-fields, .deck-block { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; gap: 8px; }
+.control-deck, .control-deck :deep(.current-map), .control-deck :deep(.current-map label) { min-width: 0; grid-template-columns: minmax(0, 1fr); }
+.control-deck :deep(select), .deck-hint { max-width: 100%; overflow-wrap: anywhere; }
 .deck-block {
   padding: 8px;
   border: 1px solid var(--deck-rule);

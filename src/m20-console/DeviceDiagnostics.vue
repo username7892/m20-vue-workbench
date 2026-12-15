@@ -2,17 +2,17 @@
 import { computed, inject, shallowRef, watchEffect } from 'vue'
 import { Activity, Bot, Radio, ScanEye } from 'lucide-vue-next'
 import { consoleKey } from './store'
-import { legacyAvailable, verified } from './capabilities'
+import { deployment, legacyAvailable } from './capabilities'
 import { legacyHref } from './legacy'
-import { deviceTimeText, pageTimeText } from './deviceTime'
-import { deploymentLabel, gatewayStatus, httpCode, readingIssue, robotStatus, unconfigured } from './deviceDiagnostics'
+import { deviceTimeText, pageTimeText, receiptDelta } from './deviceTime'
+import { gatewayStatus, httpCode, readingIssue, robotStatus, unconfigured } from './deviceDiagnostics'
 import { evaluateDetections } from './detectionStatus'
 import { rfidDiagnostics } from './rfidDiagnostics'
 
 const props = defineProps<{ now: number }>()
 const store = inject(consoleKey)!
-const device = deploymentLabel(verified.deviceId)
-const backend = deploymentLabel(verified.backendId)
+const { deviceId: device, backendId: backend, capabilities } = deployment
+const enabledCount = capabilities.filter(item => item.enabled).length
 const integration = legacyAvailable('/#integration')
 const advanced = legacyAvailable('/internal.html')
 const gateway = computed(() => gatewayStatus(store.health, props.now))
@@ -65,7 +65,7 @@ const previous = computed(() => {
       <h3>设备状态</h3>
       <span class="readonly">只读</span>
       <span>{{ device ? '部署设备标识 ' + device : '设备标识未提供' }}</span>
-      <span v-if="backend">部署后端标识 {{ backend }}</span>
+      <span>{{ backend ? '部署后端标识 ' + backend : '后端标识未提供' }}</span>
       <span class="timezone">各项时间均为北京时间</span>
     </header>
     <slot />
@@ -83,6 +83,7 @@ const previous = computed(() => {
           <span v-if="gateway.controlDisabled">服务未开放控制</span>
         </div>
         <div v-if="!store.health.error" class="time">服务时间 {{ gateway.time }}</div>
+        <div v-if="!store.health.error && store.health.updatedAt" class="time">服务时间差 {{ receiptDelta(store.health.data?.time, store.health.updatedAt) }}</div>
         <div class="pair">
           <strong :class="robot.valid ? 'ok' : 'attention'">{{ robot.label }}</strong>
           <span v-if="robot.reason && !unconfigured(store.robot)">{{ robot.reason }}</span>
@@ -92,6 +93,7 @@ const previous = computed(() => {
       <section class="device-group" data-testid="device-telemetry">
         <h4><Bot aria-hidden="true" /> 机器人读数</h4>
         <div v-if="!store.robot.error" class="time">{{ robot.timeLabel }} {{ robot.timeText }}</div>
+        <div v-if="!store.robot.error && store.robot.updatedAt" class="time">观测时间差 {{ receiptDelta(store.robot.data?.observedAt, store.robot.updatedAt) }}</div>
         <dl v-if="robot.valid">
           <div><dt>定位</dt><dd :class="robot.location === '就绪' ? 'ok' : 'attention'">{{ robot.location }}</dd></div>
           <div><dt>导航</dt><dd :class="robot.navigation === '就绪' ? 'ok' : 'attention'">{{ robot.navigation }}</dd></div>
@@ -129,6 +131,27 @@ const previous = computed(() => {
       </section>
     </div>
 
+    <section class="device-tools" aria-label="版本与能力" data-testid="device-deployment">
+      <div class="pair">
+        <h4>版本与能力</h4>
+        <span class="readonly">前端构建声明</span>
+        <span>设备版本 {{ deployment.deviceVersion || '待核实' }}</span>
+        <span>后端版本 {{ deployment.backendVersion || '待核实' }}</span>
+      </div>
+      <div v-if="deployment.missing" class="attention">{{ deployment.missing }}缺失或无效，以下入口受限。</div>
+      <div v-if="deployment.unknown" class="attention">构建中有无法识别的能力名，已忽略。</div>
+      <details>
+        <summary>已声明且标识齐全 {{ enabledCount }} / {{ capabilities.length }} 项</summary>
+        <dl class="capability-list">
+          <div v-for="item in capabilities" :key="item.key">
+            <dt>{{ item.name }}</dt>
+            <dd :class="{ ok: item.enabled }">{{ item.enabled ? '已声明' : item.declared ? '标识待核对' : '未声明' }}</dd>
+          </div>
+        </dl>
+      </details>
+      <span class="time">版本来自构建配置。更换设备或后端后，须重新核对版本，逐项隔离验收后再声明能力。</span>
+    </section>
+
     <section class="device-tools" aria-label="设备诊断">
       <div class="tool-links">
         <h4>设备诊断</h4>
@@ -143,6 +166,7 @@ const previous = computed(() => {
       </div>
       <details>
         <summary>技术详情</summary>
+        <p class="time">浏览器时间 {{ pageTimeText(now) }}。时间差为页面接收时间减去来源时间，包含传输延迟。负值表示来源时间在后。校时后须重新读取，原始记录保留。</p>
         <div v-for="row in details" :key="row.name" class="tech-row">
           <strong>{{ row.name }}</strong>
           <span>{{ row.result }}</span>
@@ -202,6 +226,7 @@ dd { font-size: 15px; font-weight: 600; }
 .attention { color: var(--ui-warning); }
 .tool-links a { display: inline-flex; align-items: center; font-size: 14px; min-height: 38px; padding: 5px 10px; border-radius: var(--ui-radius); border: 1px solid var(--ui-line); }
 .tool-links a:hover { background: var(--ui-selected); }
+.capability-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); margin-top: 8px; }
 summary { width: fit-content; color: var(--ui-accent); cursor: pointer; padding: 4px 0; }
 .tech-row { display: grid; grid-template-columns: 0.55fr 0.9fr 1.5fr 1.3fr; gap: 4px 10px; padding: 8px 0; border-top: 1px solid var(--ui-line); }
 @container (max-width: 790px) {

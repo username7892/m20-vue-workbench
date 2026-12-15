@@ -204,7 +204,7 @@ test('simulation tasks isolate the shared cache, progress and emergency state', 
     assert.equal(demo().status, 'paused')
     assert.equal(demo().completed, 0)
     await click('解除模拟急停')
-    await click('配置巡检路线')
+    await click('配置仿真路线')
     assert.equal(location.search, '?view=simulation-tasks')
     await step()
     assert.equal(demo().completed, 0)
@@ -226,7 +226,7 @@ test('simulation tasks isolate the shared cache, progress and emergency state', 
     await settle()
     await click('播放')
     assert.ok(button('暂停'))
-    await click('配置巡检路线')
+    await click('配置仿真路线')
     await click('模拟急停')
     const label = '仿真测试，模拟急停已触发'
     assert.equal(content(button('告警中心')), '告警中心')

@@ -34,7 +34,7 @@ def active_map():
     for filename in ('occ_grid.pgm', 'occ_grid.yaml', 'full_cloud.pcd'):
         try:
             info = os.stat(os.path.join(active, filename))
-            parts.append(str(info.st_mtime_ns) + ':' + str(info.st_size))
+            parts.append(f'{info.st_mtime_ns}:{info.st_size}:{info.st_ctime_ns}:{info.st_ino}')
         except OSError:
             parts.append('-')
     return (name, '.'.join(parts))

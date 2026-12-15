@@ -1,4 +1,10 @@
 <script setup>
+import { readMapGrid } from '../../m20-console/readMapAssets'
+import { outsidePoints, configConflicts } from '../../shared/routeChecks.js'
+import OccupancyStage from '../map/OccupancyStage.vue'
+import ConfigurationFeedback from '../../m20-console/ConfigurationFeedback.vue'
+import { verified } from '../../m20-console/capabilities'
+import { routeFeatureBlock } from '../../m20-console/patrolReadiness'
 import { computed, nextTick, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue'
 import { ChevronDown, Plus, X } from 'lucide-vue-next'
 import { activeReading, useReadingTime } from '../../m20-console/mapReadings'
@@ -43,7 +49,7 @@ const now = useReadingTime(() => live.value)
 const robot = useRobotInspectionRoutes(live, currentCatalog, tasks, now)
 const simulationTasks = computed(() => tasks.value.filter(isSimulationTask))
 const visibleTasks = computed(() => props.real ? robot.tasks.value : simulationTasks.value)
-const availableMaps = computed(() => props.real ? (currentCatalog.value?.maps ?? []).map(id => ({ id, label: id })) : props.maps)
+const availableMaps = computed(() => props.real ? (currentCatalog.value?.maps ?? []).map(id => ({ id, label: id, revision: currentCatalog.value?.revisions?.[id] })) : props.maps)
 const availableRobots = computed(() => props.real ? [{ id: 'm20', name: 'M20' }] : props.robots)
 
 // The list stays mounted while navigating to real task subpages. While hidden,
@@ -95,13 +101,60 @@ const runningTask = computed(() => simulationTasks.value.find(task => task.statu
 const pausedTask = shallowRef(null)
 const routeIssue = computed(() => props.real ? robot.problems.value.routes : '')
 const bindingIssue = computed(() => props.real ? robot.problems.value.bindings : '')
+const originalBinding = computed(() => robot.store.routeMaps.data?.find(b => b.routeId === selectedId.value))
+const repairRevision = computed(() => currentCatalog.value?.revisions?.[repairMapId.value])
+const preview = shallowRef(null)
+const previewError = ref('')
+watch([repairMapId, repairRevision, dialogMode], async ([id, revision, mode], _, onCleanup) => {
+  preview.value = null
+  previewError.value = ''
+  if (mode !== 'repair' || !id || !revision) return
+  const controller = new AbortController()
+  onCleanup(() => controller.abort())
+  try {
+    const grid = await readMapGrid(id, controller.signal)
+    if (!controller.signal.aborted) preview.value = { ...grid, revision }
+  } catch (error) {
+    if (!controller.signal.aborted) previewError.value = error.message
+  }
+}, { flush: 'sync' })
+const previewPoints = computed(() => (selectedTask.value?.gosRoute?.points ?? [])
+  .map((p, index) => ({x: p.x, y: p.y, routeIndex: index + 1})))
+const repairIssue = computed(() => {
+  if (selectedTask.value?.gosRoute?.version !== repairVersion.value) return '路线已更新，请返回任务列表重新核对'
+  if (!repairMapId.value) return '请选择原路线对应的地图'
+  if (!repairRevision.value) return '目标地图缺少修订号，请刷新目录'
+  if (previewError.value) return previewError.value
+  if (!preview.value || preview.value.revision !== repairRevision.value || preview.value.map.id !== repairMapId.value)
+    return '正在核对目标地图…'
+  if (!previewPoints.value.length) return '路线缺少点位'
+  const outside = outsidePoints(preview.value.map, previewPoints.value)
+  const issues = configConflicts(selectedTask.value.gosRoute.points)
+  if (outside.length) issues.unshift(outside.length + ' 个点越界：' + outside.join('、'))
+  return issues.join('。')
+})
 const onMap = computed(() => {
   const mapId = filters.value.mapFilter
   if (routeIssue.value || (mapId && bindingIssue.value && visibleTasks.value.length)) return null
   return mapId ? visibleTasks.value.filter(task => task.mapId === mapId) : visibleTasks.value
 })
+const bindingSummary = computed(() => {
+  if (!live.value || routeIssue.value || bindingIssue.value || !currentCatalog.value || mapPlaceholder.value) return ''
+  const rows = matchesSearch.value
+  const missing = rows.filter(r => !r.hasBinding).length
+  const pending = rows.filter(r => r.hasBinding && r.bindingPending).length
+  const passed = rows.length - missing - pending
+  const ready = rows.filter(r => !isInProgress(r) && !executionBlock(r, robot.problems.value, currentMap.value)).length
+  return '搜索与地图范围内：未绑定 ' + missing + ' · 版本或修订待核对 ' + pending + ' · 绑定一致 ' + passed
+    + ' · 参数冲突 ' + rows.filter(r => r.conflicts.length).length
+    + ' · 可进入启动检查 ' + (robot.problems.value.task ? '—' : ready)
+})
+function statusText(status, label = statusLabels[status]) {
+  if (!props.real) return label
+  return ({all:'全部路线', pending:'当前空闲'})[status] || label
+}
 const counts = computed(() => {
-  const rows = onMap.value
+  const rows = onMap.value && matchesSearch.value
   if (!rows) return {}
   if (rows.some(task => task.statusIssue)) return { all: rows.length }
   const result = Object.fromEntries(statuses.map(([key]) => [key, 0]))
@@ -148,11 +201,11 @@ function executionBlock(task, problems, active) {
   if (robot.store.busy) return '操作处理中，请稍后再试。'
   const problem = problems.routes || statusIssue || problems.bindings
   if (problem) return problem.split(' · ')[0]
-  if (task.bindingPending) return '请先核对并补绑所属地图。'
+  if (task.bindingPending) return task.bindingReason + '，请先核对并补绑所属地图。'
   if (active.reason) return active.reason.split(' · ')[0]
   if (!currentCatalog.value.maps.includes(task.mapId)) return `路线绑定的 ${task.mapId} 已不在地图目录，请核对路线所属地图。`
   if (task.mapId !== active.id) return `路线使用 ${task.mapId}，机器人当前使用 ${active.id}。请核对地图场景。`
-  return ''
+  return routeFeatureBlock(task.gosRoute, verified.charge)
 }
 const taskRows = computed(() => filtered.value.map(task => ({
   task, reason: live.value ? executionBlock(task, robot.problems.value, currentMap.value) : '',
@@ -214,7 +267,7 @@ function canLeaveEditor() {
 defineExpose({ canLeaveEditor })
 
 async function repairBinding() {
-  if (!props.active || !props.real || saving.value || !repairMapId.value) return
+  if (!props.active || !props.real || saving.value || !repairMapId.value || repairIssue.value) return
   if (!selectedTask.value?.bindingPending || selectedTask.value.gosRoute.version !== repairVersion.value || routeIssue.value) {
     submissionError.value = '路线已更新，请返回任务列表重新核对'
     return
@@ -226,6 +279,7 @@ async function repairBinding() {
     if (await robot.repair(selectedTask.value, repairMapId.value) && current === session) {
       savedId.value = selectedId.value
       dialog.value?.close()
+      dialogMode.value = ''
     }
   } catch (error) { if (current === session) submissionError.value = error.message }
   finally { if (current === session) saving.value = false }
@@ -290,6 +344,10 @@ function copyTask(task) {
 
 async function removeTask() {
   const task = selectedTask.value
+  if (props.real && task?.gosRoute?.version !== repairVersion.value) {
+    submissionError.value = '路线版本已变化，请重新核对'
+    return
+  }
   if (!props.active || dialogMode.value !== 'delete' || !task || isInProgress(task) || saving.value) return
   const current = session
   submissionError.value = ''
@@ -307,7 +365,7 @@ async function removeTask() {
 function executeTask(task) {
   if (!props.active || props.routeId || props.real !== Boolean(task.gosRoute)) return
   const current = visibleTasks.value.find(item => item.id === task.id)
-  if (!current || current.gosRoute?.version !== task.gosRoute?.version || current.mapId !== task.mapId || current.status !== task.status) {
+  if (!current || current.gosRoute?.version !== task.gosRoute?.version || current.mapId !== task.mapId || current.mapRevision !== task.mapRevision || current.status !== task.status) {
     executionNotice.value = '路线或状态已变化，请重新核对。'
     return
   }
@@ -392,7 +450,10 @@ onBeforeUnmount(() => {
       :appearance="appearance" :cloud-style="cloudStyle" :catalog-status="real ? (mapCatalogError ? 'error' : mapCatalog ? 'ready' : 'loading') : catalogStatus"
       :real="real" :catalog-error="real ? mapCatalogError : ''" :active-map-id="real ? currentCatalog?.activeId : ''"
       :copy="copying" :saving="saving" :submission-error="submissionError"
-      @save="saveTask" @cancel="emit('close-route')" />
+      :uncertain="real && robot.store.configuration.uncertain" @edited="submissionError = ''"
+      @save="saveTask" @cancel="emit('close-route')">
+      <ConfigurationFeedback v-if="real && robot.store.configuration.uncertain" />
+    </InspectionRouteEditor>
     <section v-else-if="routeId" class="task-list" aria-labelledby="unavailable-route-title">
       <header class="task-list-header"><h3 id="unavailable-route-title">巡检路线</h3></header>
       <div class="task-empty">
@@ -401,10 +462,11 @@ onBeforeUnmount(() => {
       </div>
     </section>
     <template v-else-if="active">
+    <ConfigurationFeedback v-if="real && robot.store.configuration.uncertain" />
     <header class="tasks-intro">
       <div>
         <h2 id="inspection-tasks-title">{{ real ? '巡检任务' : '仿真巡检任务' }}</h2>
-        <p class="tasks-intro-description">{{ real ? '编排实机路线，核对地图绑定和执行状态。' : '本地路线仅用于仿真，保存在当前浏览器。' }}</p>
+        <p class="tasks-intro-description">{{ real ? '按路线显示当前执行状态，历史结果请查看巡检记录。绑定一致后仍需启动检查。' : '本地路线仅用于仿真，保存在当前浏览器。' }}</p>
       </div>
       <div class="task-header-actions">
         <button v-if="real" type="button" class="task-button" @click="emit('open-advanced')">高级路线编辑</button>
@@ -418,7 +480,7 @@ onBeforeUnmount(() => {
     <div class="task-summary" role="group" aria-label="按任务状态查看">
       <button v-for="[status, label] in statuses" :key="status" type="button" class="task-stat"
         :aria-pressed="filters.statusFilter === status" @click="filters.statusFilter = status">
-        <span>{{ label }}</span><strong>{{ counts[status] ?? '—' }}</strong>
+        <span>{{ statusText(status,label) }}</span><strong>{{ counts[status] ?? '—' }}</strong>
       </button>
     </div>
 
@@ -432,7 +494,7 @@ onBeforeUnmount(() => {
         <span class="task-select">
           <select v-model="filters.statusFilter" data-testid="task-statusFilter">
             <option v-for="[status, label] in statuses" :key="status" :value="status">
-              {{ status === 'all' ? '全部状态' : label }}
+              {{ status === 'all' ? '全部状态' : statusText(status,label) }}
             </option>
           </select>
           <ChevronDown :size="15" aria-hidden="true" />
@@ -473,13 +535,14 @@ onBeforeUnmount(() => {
 
     <section class="task-list" aria-labelledby="task-list-title">
       <header class="task-list-header">
-        <h3 id="task-list-title">任务列表</h3>
+        <h3 id="task-list-title">{{ real ? '实机路线' : '任务列表' }}</h3>
         <div class="task-tally">
           <p aria-live="polite">显示 {{ incomplete ? '—' : filtered.length }} / {{ routeIssue ? '—' : visibleTasks.length }} 项</p>
           <button v-if="real" type="button" class="task-button" :disabled="robot.store.refreshing" @click="refreshList">刷新列表</button>
         </div>
       </header>
-      <p v-if="listIssue" class="task-notice" role="status">{{ listIssue }}</p>
+      <p v-if="bindingSummary" class="task-notice">{{ bindingSummary }}</p>
+      <p v-if="listIssue"  class="task-notice" role="status">{{ listIssue }}</p>
 
       <table v-if="filtered.length" aria-labelledby="task-list-title">
         <thead>
@@ -489,6 +552,7 @@ onBeforeUnmount(() => {
           <tr v-for="({ task, reason }, index) in taskRows" :key="task.id">
             <td class="task-info">
               <strong>{{ task.name }}</strong>
+              <small v-if="real && task.gosRoute"> v{{ task.gosRoute.version }}</small>
               <p v-if="task.description">{{ task.description }}</p>
               <div v-if="task.actions.length" class="task-actions-tags">
                 <span v-for="action in task.actions" :key="action">{{ action }}</span>
@@ -497,6 +561,7 @@ onBeforeUnmount(() => {
             <td class="task-context" data-label="机器狗 / 场景">
               <span>{{ robotNames[task.robotId] || '未分配机器狗' }}</span>
               <p>{{ task.scene }}</p>
+              <p v-if="real && task.conflicts?.length" class="task-error">{{ task.conflicts.join('。') }}</p>
               <button v-if="real && task.bindingPending" type="button" class="task-button task-repair"
                 :disabled="saving || isInProgress(task)" @click="openDialog('repair', task)">核对并补绑</button>
             </td>
@@ -506,7 +571,7 @@ onBeforeUnmount(() => {
               <p v-if="task.failure">异常：{{ task.failure }}</p>
             </td>
             <td data-label="状态">
-              <span class="task-status" :data-status="task.status">{{ statusLabels[task.status] }}</span>
+              <span class="task-status" :data-status="task.status">{{ statusText(task.status) }}</span>
               <p v-if="isInProgress(task)" class="task-progress">{{ task.completed }} / {{ totalPoints(task) }} 点</p>
             </td>
             <td class="task-time" data-label="更新时间">
@@ -542,6 +607,7 @@ onBeforeUnmount(() => {
       </div>
 
       <template v-if="dialogMode === 'repair'">
+        <ConfigurationFeedback v-if="robot.store.configuration.uncertain" />
         <p class="task-dialog-text">仅更新「{{ selectedTask?.name }}」V{{ repairVersion }} 的地图绑定。请核对点位与地图，不会重新保存路线。</p>
         <label class="task-field task-repair">
           <span>所属地图</span>
@@ -550,16 +616,33 @@ onBeforeUnmount(() => {
             <option v-for="map in availableMaps" :key="map.id" :value="map.id">{{ map.label }}</option>
           </select>
         </label>
+        <p class="task-dialog-text">原地图 {{ originalBinding?.mapKey || '未绑定' }} · 原修订 {{ originalBinding?.mapRevision || '缺失' }}</p>
+        <details v-if="repairRevision" class="task-dialog-text"><summary>查看目标地图修订</summary>{{ repairRevision }}</details>
+        <div v-if="preview" class="repair-preview">
+          <OccupancyStage :map="preview.map" :raster="preview.raster" :route="previewPoints"
+            :layers="{grid:true,route:true}" :appearance="appearance" />
+        </div>
+        <p class="task-dialog-text" :class="{'task-error':repairIssue && repairMapId}" role="status">
+          {{ repairIssue || '所有点位均在栅格范围内，请对照原图确认路线位置。' }}
+        </p>
+        <details v-if="selectedTask?.gosRoute"  class="task-dialog-text">
+          <summary>核对 {{ selectedTask.points.length }} 个点位和末点动作</summary>
+          <ol style="max-height: 25vh; overflow: auto">
+            <li v-for="(p, index) in selectedTask.gosRoute.points" :key="index">
+              X {{ p.x }} · Y {{ p.y }} · Z {{ p.z ?? '—' }} · {{ p.pointTask?.action || 'NONE' }}
+            </li>
+          </ol>
+        </details>
         <p v-if="submissionError || robot.store.configurationBlock()" class="task-error" role="alert">{{ submissionError || robot.store.configurationBlock() }}</p>
         <div class="task-dialog-actions">
           <button class="task-button" type="button" @click="closeDialog">取消</button>
-          <button class="task-button task-primary" type="button" :disabled="saving || !selectedTask?.bindingPending || !!routeIssue || !repairMapId || !!robot.store.configurationBlock()" @click="repairBinding">
+          <button class="task-button task-primary" type="button" :disabled="saving || !selectedTask?.bindingPending || !!routeIssue || !!repairIssue || !!robot.store.configurationBlock()" @click="repairBinding">
             {{ saving ? '正在核对…' : '读取服务器版本并核对' }}
           </button>
         </div>
       </template>
       <template v-if="dialogMode === 'delete' && selectedTask">
-        <p class="task-dialog-text">确定删除「{{ selectedTask.name }}」？</p>
+        <p class="task-dialog-text">确定删除「{{ selectedTask.name }}」？<span v-if="real"> v{{ selectedTask.gosRoute.version }} · ID {{ selectedTask.id }}</span></p>
         <p v-if="submissionError" class="task-error" role="alert">{{ submissionError }}</p>
         <div class="task-dialog-actions">
           <button type="button" class="task-button" @click="closeDialog">取消</button>

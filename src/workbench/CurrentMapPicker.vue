@@ -2,7 +2,8 @@
 import { computed, inject, nextTick, onBeforeUnmount, reactive, ref, useId, watch } from 'vue'
 import { consoleKey } from '../m20-console/store'
 import { request } from '../m20-console/api'
-import { scheduleReadBlock } from '../m20-console/capabilities'
+import { routeFeatureBlock } from '../m20-console/patrolReadiness'
+import { verified, scheduleReadBlock } from '../m20-console/capabilities'
 import type { RelocationPose } from '../m20-console/mapPose'
 import type { MapMetadata } from '../m20-console/types'
 import type { WorkbenchMapCatalog } from './useWorkbenchMapCatalog'
@@ -100,19 +101,30 @@ const mappingControls = computed(() => ({ name: mappingName.value, pending: mapp
   uncertain: canReviewSwitch.value,
   canRelease: canReviewSwitch.value && !refreshingMapStatus.value,
   releaseLabel: '核对并使用当前地图' }))
+const revision = computed(() => props.catalog?.revisions?.[activeId.value])
 const mapRoutes = computed(() => store.routes.stale || store.routeMaps.stale ? []
-  : routesForMap(store.routes.data, store.routeMaps.data, activeId.value))
+  : routesForMap(store.routes.data, store.routeMaps.data, activeId.value, revision.value))
+const pendingRoutes = computed(() => {
+  if (store.routes.stale || store.routeMaps.stale || !activeId.value || !revision.value) return []
+  return store.routes.data?.filter(route => !mapRoutes.value.includes(route)
+    && store.routeMaps.data?.some(binding => binding.mapKey === activeId.value && route.id === binding.routeId)) ?? []
+})
+const reviewRoute = computed(() => pendingRoutes.value.length === 1 ? pendingRoutes.value[0] : null)
 const routeStatus = computed(() => {
   if (store.routes.error || store.routeMaps.error) return store.routes.error || store.routeMaps.error
   if (store.routes.loading || store.routeMaps.loading) return '正在读取路线…'
-  if (store.routeMaps.data?.some(binding => binding.mapKey === activeId.value
-    && store.routes.data?.some(route => route.id === binding.routeId && route.version !== binding.routeVersion))) {
-    return '有路线所属地图待同步，请在巡检任务中核对'
+  if (activeId.value && !revision.value) return '地图修订未知，请刷新地图目录'
+  const pending = pendingRoutes.value
+  if (pending.length) {
+    const first = pending[0]
+    const count = pending.length > 1 ? '等 ' + pending.length + ' 条路线' : ''
+    return ['「' + first.name + '」' + count + '的路线版本或地图修订待核对，请在巡检任务中核对并补绑',
+      pending.length === 1 && routeFeatureBlock(first, verified.charge)].filter(Boolean).join('。')
   }
   return ''
 })
 const patrol = reactive(useWorkbenchPatrol(store, {
-  activeId, routes: mapRoutes, blocked: () => Boolean(props.catalogError || target.value || !props.catalogReadAt || Date.now() - props.catalogReadAt > 15000),
+  activeId, revision, routes: mapRoutes, blocked: () => Boolean(props.catalogError || target.value || !props.catalogReadAt || Date.now() - props.catalogReadAt > 15000),
   refresh: () => props.refreshCatalog(true),
 }, props.lastPatrol))
 watch(() => patrol.snapshot, value => emit('patrol-change', value))
@@ -122,7 +134,7 @@ async function relocate(pose: RelocationPose, map: MapMetadata) {
   return store.relocate(pose, true, map)
 }
 defineExpose({ task, patrol, mapping, mappingControls, startMapping, stopMapping, applySavedMap, refreshMapStatus, release,
-  mapRoutes, routeStatus, relocationStatus, relocateBlock: store.relocateBlock, relocate })
+  mapRoutes, routeStatus, reviewRoute, relocationStatus, relocateBlock: store.relocateBlock, relocate })
 const guard = computed(() => {
   if (target.value) return switchNotice.value
   if (props.catalogError) return props.catalogError
@@ -272,6 +284,7 @@ async function refreshMapStatus() {
         {{ id }}{{ id === activeId ? ' · 当前' : gosMaps.has(id) ? '' : ' · GOS 未同步' }}
       </option>
     </select>
+    <details v-if="activeId" style="overflow-wrap:anywhere;font-size:12px"><summary>完整地图名称</summary>{{ activeId }}</details>
     </label>
     <p v-if="guard || completed" :id="statusId" role="status">{{ guard || completed }}</p>
     <p v-if="recoveryError" role="alert">{{ recoveryError }}</p>

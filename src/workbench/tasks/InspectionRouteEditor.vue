@@ -1,5 +1,6 @@
 <script setup>
-import { computed, nextTick, reactive, ref, shallowRef, watch } from 'vue'
+import { configConflicts } from '../../shared/routeChecks.js'
+import { computed, nextTick, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue'
 import { ArrowLeft, Crosshair, Plus, Save, Shield, Trash2 } from 'lucide-vue-next'
 import { mapContainsPoint } from '../map/generateScene.js'
 import { readMapGrid, readMapPointCloud } from '../../m20-console/readMapAssets'
@@ -18,9 +19,10 @@ const props = defineProps({
   real: Boolean,
   saving: Boolean,
   submissionError: String,
+  uncertain: Boolean,
   copy: Boolean,
 })
-const emit = defineEmits(['save', 'cancel'])
+const emit = defineEmits(['save', 'cancel', 'edited'])
 
 const task = props.task
 const pointOptions = [
@@ -32,7 +34,8 @@ const pointOptions = [
 ]
 const routeName = ref(task ? task.name + (props.copy ? '（副本）' : '') : '')
 const originalEnd = task?.gosRoute?.points?.at(-1)
-const returnToCharge = ref(!task?.gosRoute && verified.charge || originalEnd?.pointTask?.action === 'CHARGE' || originalEnd?.pointInfo === 3)
+const hadCharge = originalEnd?.pointTask?.action === 'CHARGE' || originalEnd?.pointInfo === 3
+const returnToCharge = ref(hadCharge)
 const mapId = ref(task ? task.mapId ?? '' : props.activeMapId ?? '')
 const mapOption = computed(() => props.maps.find(map => map.id === mapId.value))
 const robotRaster = shallowRef(null)
@@ -48,6 +51,22 @@ const points = ref((task?.points ?? []).map(point => ({
   y: Number.isFinite(point?.y) ? point.y : null,
   config: pointConfigFrom(point?.config),
 })))
+const versionChanged = computed(() => props.real && task?.gosRoute?.version !== props.task?.gosRoute?.version)
+const originalLast = computed(() => hadCharge && points.value.at(-1)?.sourceIndex === task.gosRoute.points.length - 1)
+const actionNames = { SCAN_SEEK: '搜查', MULTI_PERSON_SPIN: '多人旋转搜查', PERSON_APPROACH: '人员接近', BLINK_LIGHT: '闪灯' }
+const specialActions = computed(() => points.value.flatMap((point,index) => {
+  const action = task?.gosRoute?.points[point.sourceIndex]?.pointTask?.action
+  const label = 'P' + (index + 1) + ' '
+  if (returnToCharge.value && index === points.value.length - 1) return [label + '回充']
+  return action && !['NONE', 'CHARGE'].includes(action) ? [label + (actionNames[action] || action)] : []
+}))
+const conflicts = computed(() => props.real ? configConflicts(points.value.map(point => ({
+  navigationMode: point.config.navigation === 'autonomous' ? 1 : 0,
+  mode: point.config.terrain === 'stairs' ? 'STAIR' : 'FLAT',
+  gait: point.config.gait === 'agile-stairs' ? 0x3003 : 0x3002,
+  speed: point.config.speed === 'low' ? 1 : 0,
+  pointTask: task?.gosRoute?.points[point.sourceIndex]?.pointTask,
+}))) : [])
 const draftSnapshot = () => JSON.stringify([routeName.value, mapId.value, returnToCharge.value, points.value])
 let savedSnapshot = draftSnapshot()
 function markSaved() { savedSnapshot = draftSnapshot() }
@@ -56,6 +75,13 @@ function canLeave() {
   return window.confirm('确认离开路线编辑并放弃未保存的修改？')
 }
 defineExpose({ markSaved, canLeave })
+function protectDraft(event) {
+  if (draftSnapshot() === savedSnapshot && !props.saving) return
+  event.preventDefault()
+  event.returnValue = ''
+}
+window.addEventListener('beforeunload', protectDraft)
+onBeforeUnmount(() => window.removeEventListener('beforeunload', protectDraft))
 const legacyPoints = mapId.value ? [] : points.value.map(point => task?.gosRoute ? point : { ...point, x: null, y: null })
 const mapDrafts = new Map()
 const pointId = ref(null)
@@ -69,6 +95,13 @@ const bulkRange = reactive({ start: '', end: '' })
 const bulkStatus = ref(null)
 const pointError = ref('')
 const saveError = ref('')
+watch(draftSnapshot, () => {
+  saveError.value = ''
+  emit('edited')
+})
+watch(originalLast, (current, previous) => {
+  if (previous && !current) returnToCharge.value = false
+})
 const pointRows = computed(() => points.value.map((point, index) => ({
   point,
   label: pointLabel(index),
@@ -95,7 +128,7 @@ watch(() => props.activeMapId, id => {
     if (clean) markSaved()
   }
 })
-watch(() => props.real ? mapOption.value?.id : '', (id, _, onCleanup) => {
+watch([() => props.real ? mapOption.value?.id : '', () => mapOption.value?.revision], ([id, revision], _, onCleanup) => {
   robotRaster.value = null
   robotCloud.value = null
   rasterStatus.value = cloudStatus.value = 'loading'
@@ -104,7 +137,7 @@ watch(() => props.real ? mapOption.value?.id : '', (id, _, onCleanup) => {
   onCleanup(() => controller.abort())
   readMapGrid(id, controller.signal).then(result => {
     if (controller.signal.aborted) return
-    robotRaster.value = { ...result, map: { ...result.map, label: id } }
+    robotRaster.value = { ...result, map: { ...result.map, label: id, revision } }
     rasterStatus.value = 'ready'
   }).catch(() => { if (!controller.signal.aborted) rasterStatus.value = 'error' })
   readMapPointCloud(id, controller.signal).then(result => {
@@ -157,6 +190,8 @@ function addPoint(point) {
     pointError.value = '点位超出当前地图范围，请重新设定。'
     return
   }
+  if (returnToCharge.value && !window.confirm('新增点位会改变末点并取消原回充动作。确认添加？')) return
+  returnToCharge.value = false
   points.value.push({ id: requestId(), name: '', ...point, config: { ...nextPointConfig } })
   stopAdjustment()
   saveError.value = ''
@@ -230,7 +265,7 @@ function applyBulkConfig() {
   }
   for (const point of points.value.slice(start - 1, end)) point.config = { ...nextPointConfig }
   const range = start === end ? pointLabel(start - 1) : `${pointLabel(start - 1)} 至 ${pointLabel(end - 1)}`
-  bulkStatus.value = { error: false, text: `已应用当前配置到 ${range}。` }
+  bulkStatus.value = { error: false, text: `已在草稿中应用配置到 ${range}。` }
 }
 
 function selectAllPoints(checked) {
@@ -238,7 +273,11 @@ function selectAllPoints(checked) {
 }
 
 function removePoints(ids) {
-  if (!ids.size) return
+  if (!ids.size || props.saving) return
+  if (returnToCharge.value && ids.has(points.value.at(-1)?.id)) {
+    if (!window.confirm('删除当前末点将取消回充，保留的点位动作保持不变。确认删除？')) return
+    returnToCharge.value = false
+  }
   points.value = points.value.filter(point => !ids.has(point.id))
   if (ids.has(pointId.value)) pointId.value = null
   adjustmentError.value = ''
@@ -252,7 +291,7 @@ function removePoint(id) {
 }
 
 function saveRoute() {
-  if (props.saving) return
+  if (props.saving || props.uncertain || conflicts.value.length) return
   const name = routeName.value.trim()
   if (!name || !selectedMap.value) {
     saveError.value = '请填写路线名称并选择巡检地图。'
@@ -269,6 +308,7 @@ function saveRoute() {
   emit('save', {
     name,
     baseRouteVersion: task?.gosRoute?.version,
+    baseMapRevision: selectedMap.value.revision,
     mapId: selectedMap.value.id,
     scene: selectedMap.value.label,
     ...(props.real && { returnToCharge: returnToCharge.value }),
@@ -288,11 +328,12 @@ function saveRoute() {
       </button>
     </header>
 
-    <form class="route-editor-form" novalidate @submit.prevent="saveRoute">
+    <slot />
+    <form class="route-editor-form" :inert="saving || undefined" :aria-busy="saving" novalidate @submit.prevent="saveRoute">
       <div class="panel route-editor-basics">
         <label class="route-field">
           <span>路线名称</span>
-          <input v-model="routeName" type="text" required maxlength="80" placeholder="输入巡检路线名称" autocomplete="off">
+          <input :disabled="saving" v-model="routeName" type="text" required maxlength="80" placeholder="输入巡检路线名称" autocomplete="off">
         </label>
         <label class="route-field">
           <span>巡检地图</span>
@@ -378,17 +419,21 @@ function saveRoute() {
             <div class="route-points-header-actions">
               <span>{{ positionedPoints.length }} / {{ points.length }} 个已设坐标</span>
               <label v-if="real" class="route-charge-toggle">
-                <input v-model="returnToCharge" type="checkbox" :disabled="saving || (!verified.charge && !returnToCharge)" @change="saveError = ''">
-                末点自动回充{{ !verified.charge ? '（后端未验证）' : '' }}
+                <input v-model="returnToCharge" type="checkbox" :disabled="saving || (!returnToCharge && (versionChanged || (!verified.charge && !originalLast)))" @change="saveError = ''">
+                末点自动回充{{ versionChanged ? '（版本变化，请重新核对）' : !verified.charge ? (originalLast && !returnToCharge ? '（可恢复原值）' : '（后端未验证）') : '' }}
               </label>
               <button type="button" class="button route-bulk-remove" :disabled="!selectedPointIds.size"
                 aria-label="删除所选" aria-describedby="route-selected-count" @click="removePoints(selectedPointIds)">
                 <Trash2 :size="14" aria-hidden="true" />删除所选 <span id="route-selected-count">({{ selectedPointIds.size }})</span>
               </button>
-              <button type="submit" class="button route-primary" :disabled="saving"><Save :size="15" aria-hidden="true" />{{ saving ? '正在保存…' : '保存巡检路线' }}</button>
+              <button type="submit" class="button route-primary" :disabled="saving || uncertain || !!conflicts.length"><Save :size="15" aria-hidden="true" />{{ saving ? '正在保存…' : '保存巡检路线' }}</button>
             </div>
           </div>
-          <p v-if="saveError || submissionError" class="route-error" role="alert">{{ saveError || submissionError }}</p>
+          <p v-if="specialActions.length || (hadCharge && !originalLast)" class="route-config-context">
+            {{ specialActions.join(' · ') }} {{ hadCharge && !originalLast ? '原回充末点已改变，请核对回充设置。' : '' }}
+          </p>
+          <p v-if="conflicts.length" class="route-error" role="alert">{{ conflicts.join('。') }}</p>
+          <p v-if="saveError || submissionError"  class="route-error" role="alert">{{ saveError || submissionError }}</p>
 
           <div v-if="points.length" ref="pointsScroll" class="route-points-scroll" tabindex="0" aria-label="巡检点位列表" role="region">
             <div class="route-point-grid">
@@ -426,12 +471,12 @@ function saveRoute() {
                   </button>
                   <div class="route-point-location">
                     <label class="route-field">
-                      <input v-model.number="point.x" type="number" step="any" title="X 坐标（米）"
+                      <input :disabled="saving" v-model.number="point.x" type="number" step="any" title="X 坐标（米）"
                         :aria-label="`${label} X 坐标`" :aria-invalid="!positioned"
                         @input="saveError = ''" @keydown.enter.prevent>
                     </label>
                     <label class="route-field">
-                      <input v-model.number="point.y" type="number" step="any" title="Y 坐标（米）"
+                      <input :disabled="saving" v-model.number="point.y" type="number" step="any" title="Y 坐标（米）"
                         :aria-label="`${label} Y 坐标`" :aria-invalid="!positioned"
                         @input="saveError = ''" @keydown.enter.prevent>
                     </label>

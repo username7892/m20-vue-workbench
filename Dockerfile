@@ -14,6 +14,7 @@ WORKDIR /app
 COPY package.json localMapsPlugin.js ./
 COPY --from=ffmpeg /ffmpeg /usr/local/bin/ffmpeg
 COPY server ./server
+COPY src/shared ./src/shared
 COPY node_modules ./node_modules
 COPY dist ./dist
 

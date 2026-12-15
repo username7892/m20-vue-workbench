@@ -25,7 +25,8 @@ const result = await build({
         "export { createResource } from '/src/m20-console/polling.ts'",
         "export { createRfidAccess } from '/src/m20-console/rfidAccess.ts'",
         "export { rfidDiagnostics } from '/src/m20-console/rfidDiagnostics.ts'",
-        "export { deviceTimeText } from '/src/m20-console/deviceTime.ts'",
+        "export { deploymentInfo } from '/src/m20-console/capabilities.ts'",
+        "export { deviceTimeText, receiptDelta } from '/src/m20-console/deviceTime.ts'",
       ].join('\n')
     },
   }, vue()],
@@ -205,4 +206,26 @@ test('RFID 跨批、缺损、缺时间与去重口径严格区分，失败不沿
   const denied = await receive(Response.json({ error: '秘密' }, { status: 403 }))
   assert.doesNotMatch(denied.latest, /未读到|登记|0 个/)
   assert.match(denied.report, /无权查看/)
+})
+
+test('deployment declarations are bounded, scoped to named features and independent of version labels', t => {
+  const { deploymentInfo, receiptDelta } = mod.exports
+  const { section } = mount(t)
+  assert.match(section('deployment'), /前端构建声明.*设备版本 待核实.*后端版本 待核实.*2 \/ 8 项/)
+  for (const [backend, device] of [['', 'unit'], ['build', ' '], ['secret-auth', 'unit'], ['build', 'unknown/id']]) {
+    const info = deploymentInfo(backend, device, 'charge,posture,schedule,diagnostics')
+    assert.ok(info.missing)
+    assert.ok(info.capabilities.every(c => !c.enabled))
+  }
+  const info = deploymentInfo('build', 'unit', 'charge,charge, typo, diagnostics', '0.1.0-SNAPSHOT', '106_v1.0_v2.0_0728')
+  assert.equal(info.backendVersion, '0.1.0-SNAPSHOT')
+  assert.equal(info.deviceVersion, '106_v1.0_v2.0_0728')
+  assert.equal(info.unknown, true)
+  assert.deepEqual(info.capabilities.filter(c => c.enabled).map(c => c.key), ['charge', 'diagnostics'])
+  assert.equal(info.enabled('typo'), false)
+  assert.equal(deploymentInfo('build', 'unit', '', '1', '2').enabled('charge'), false)
+  const stamp = '2026-12-15T11:11:59+08:00'
+  assert.equal(receiptDelta(stamp, Date.parse(stamp) + 34), '34 毫秒')
+  assert.equal(receiptDelta(stamp, Date.parse(stamp) - 34), '−34 毫秒')
+  assert.equal(receiptDelta('', 1234), '无法计算')
 })

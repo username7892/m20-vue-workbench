@@ -14,8 +14,8 @@ test('map grid waits for paired reads and both image loads, revalidates pose aft
   const metadata = { width: 400, height: 300, resolution: 1, originX: 0, originY: 0, originYaw: 0, observedAt: 't1' }
   const catalog = { activeId: 'A', maps: ['A', 'B', 'C'] }
   const reads = {
-    '/api/system/health': { status: 'UP', controlEnabled: true },
-    '/api/robot/status': { reachable: true, stale: false, localizationReady: true, x: 2, y: 3, yaw: 0 },
+    '/api/system/health': { time: new Date().toISOString(), status: 'UP', controlEnabled: true },
+    '/api/robot/status': { observedAt: new Date().toISOString(), reachable: true, stale: false, localizationReady: true, x: 2, y: 3, yaw: 0 },
     '/api/internal/session': { mapping: false },
     '/api/patrol/schedule': { enabled: false, state: 'DISABLED' },
     '/api/workbench/maps': catalog,

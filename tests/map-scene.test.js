@@ -36,7 +36,7 @@ test('地图场景区分候选、实际渲染和活动图，预览仅保存选�
     matchMedia: () => new EventTarget(), history: { pushState: update, replaceState: update },
   })
   const reads = {
-    '/api/system/health': {status:'UP',controlEnabled:true}, '/api/robot/status': {reachable:true,stale:false},
+    '/api/system/health': {time:new Date().toISOString(),status:'UP',controlEnabled:true}, '/api/robot/status': {observedAt:new Date().toISOString(),reachable:true,stale:false},
     '/api/internal/session': {mapping:false}, '/api/routes': [], '/api/workbench/route-maps': [],
     '/api/patrol/schedule': {enabled:false,state:'DISABLED'}, '/api/tasks/active': null,
   }

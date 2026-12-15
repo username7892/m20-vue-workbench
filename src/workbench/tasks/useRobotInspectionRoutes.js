@@ -1,3 +1,5 @@
+import { configConflicts } from '../../shared/routeChecks.js'
+import { verified } from '../../m20-console/capabilities'
 import { computed, inject } from 'vue'
 import { consoleKey } from '../../m20-console/store'
 import { createRouteEditor } from '../../m20-console/routeEditor'
@@ -75,8 +77,13 @@ export function useRobotInspectionRoutes(enabled, catalog, localTasks, now) {
     const localByRoute = new Map(localTasks.value.filter(task => task.gosRouteId).map(task => [task.gosRouteId, task]))
     const active = store.task.data
     return store.routes.data.map(route => {
-      const key = bindings.get(route.id)?.mapKey
-      const mapId = !bindingIssue.value && typeof key === 'string' && key.trim() && matchesRouteBinding(route, bindings, key) ? key : ''
+      const record = bindings.get(route.id)
+      const key = record?.mapKey
+      const revision = catalog.value?.revisions?.[key]
+      // Keep the prior assignment searchable during a catalog outage, but never executable.
+      const knownAssignment = !bindingIssue.value && typeof key === 'string' && key.trim() && record.routeVersion === route.version
+      const mapId = knownAssignment ? key : ''
+      const bindingPending = !bindingIssue.value && !matchesRouteBinding(route, bindings, key, revision)
       const running = active?.route?.id === route.id ? active : null
       const knownStatus = running && Object.hasOwn(statusByCode, running.status) ? statusByCode[running.status] : ''
       const statusIssue = taskIssue.value || (running && !knownStatus ? '任务状态无法识别，请刷新核对' : '')
@@ -84,8 +91,12 @@ export function useRobotInspectionRoutes(enabled, catalog, localTasks, now) {
       return {
         description: '', rounds: 1, dwell: null, failure: '', actions: [], ...local,
         id: route.id, robotId: 'm20', gosRoute: route, name: route.name, mapId,
-        bindingPending: !bindingIssue.value && !mapId,
-        scene: bindingIssue.value ? '所属地图待核对' : mapId || '所属地图待同步',
+        hasBinding: bindings.has(route.id), conflicts: configConflicts(route.points),
+        bindingPending, mapRevision: revision,
+        bindingReason: !record ? '缺少地图绑定' : !knownAssignment ? '绑定的路线版本已变化'
+          : !revision ? '地图修订不可用' : !record.mapRevision ? '旧绑定缺少地图修订号' : '地图修订已变化',
+        scene: bindingIssue.value ? '所属地图待核对' : !mapId ? '所属地图待同步'
+          : bindingPending ? mapId + ' · 修订待核对' : mapId,
         points: route.points.map((point, index) => ({
           id: 'gos-point-' + index, sourceIndex: index, name: local?.points[index]?.name || 'P' + (index + 1),
           x: point.x, y: point.y, config: pointConfig(point),
@@ -111,6 +122,9 @@ export function useRobotInspectionRoutes(enabled, catalog, localTasks, now) {
 
   async function save(form, task, copy) {
     if (!enabled.value) throw new Error('请在实机巡检任务中保存')
+    if (!form.baseMapRevision || form.baseMapRevision !== catalog.value?.revisions?.[form.mapId]) {
+      throw new Error('地图修订缺失或已变化，请重新加载并核对路线点位')
+    }
     const editor = createRouteEditor(store, catalog)
     const session = editSession
     const original = task?.gosRoute
@@ -141,12 +155,18 @@ export function useRobotInspectionRoutes(enabled, catalog, localTasks, now) {
     draft.points = form.points.map((point, index) => {
       const saved = routePoint(point, index, copyPoints ? original.points[point.sourceIndex] : null, mapNumber)
       const charge = form.returnToCharge && index === form.points.length - 1
-      if (saved.pointTask?.action === 'CHARGE' || saved.pointInfo === 3) {
+      const existingCharge = saved.pointTask?.action === 'CHARGE' || saved.pointInfo === 3
+      if (charge && !existingCharge) {
+        if (!verified.charge) throw new Error('回充能力未验证，不能将回充转移到另一点位')
+        if ((saved.pointTask?.action && saved.pointTask.action !== 'NONE') || saved.pointTask?.waitMs || saved.pointTask?.manualApproval)
+          throw new Error('末点已有任务或等待设置，请先在高级编辑中核对，不能直接覆盖为回充')
+      }
+      if (existingCharge && !charge) {
         saved.pointInfo = 1
         saved.yaw = 1000
         saved.pointTask = { ...pointDefaults(index).pointTask, ...saved.pointTask, action: 'NONE' }
       }
-      if (charge) {
+      if (charge && !existingCharge) {
         saved.pointInfo = 1
         saved.pointTask = { ...pointDefaults(index).pointTask, ...saved.pointTask, action: 'CHARGE', waitMs: 0, manualApproval: false }
       }

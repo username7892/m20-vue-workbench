@@ -14,7 +14,7 @@ import { mapAppearance, occupancyAppearance } from './mapAppearance.js'
 import { mappingPointLimit } from './mappingPointHistory'
 import { useWorkbenchScan } from '../useWorkbenchScan'
 
-const props = defineProps({ pose: Object, appearance: String, cloudStyle: String, mode: String, activeMapId: String,
+const props = defineProps({ pose: Object, appearance: String, cloudStyle: String, mode: String, activeMapId: String, catalogRevision: String,
   catalogError: String, changingMap: Boolean, picking: Boolean, draftPose: Object, route: Array, mapping: Boolean, mappingName: String })
 const emit = defineEmits(['pose-picked'])
 const activeMapId = computed(() => props.activeMapId)
@@ -68,7 +68,7 @@ const scanSource = ref('aligned')
 const clipTop = computed(() => !rasterView.value && layers3D.value.clipTop)
 const scanEnabled = computed(() => props.mapping || (!rasterView.value && ready.value && layers3D.value.liveScan && !props.catalogError && !props.changingMap))
 const scanMapId = computed(() => props.mapping ? '' : activeMapId.value)
-const mapRevision = computed(() => !props.mapping && props.pose?.mapId === activeMapId.value ? props.pose?.mapRevision : undefined)
+const mapRevision = computed(() => props.mapping ? undefined : props.catalogRevision)
 const scanView = computed(() => props.mapping ? 'mapping' : scanSource.value)
 const { scan, status: scanStatus, mappingPose, mappingPoints } = useWorkbenchScan(scanEnabled, scanMapId, mapRevision, scanView)
 const mappingCoordinates = computed(() => Boolean(mappingPose.value || mappingPoints.value))
@@ -154,14 +154,7 @@ watch(() => props.mode, () => {
   top.value = false
 })
 
-let lastRevision
-watch([() => props.pose?.mapId, () => props.pose?.mapRevision], ([id, revision]) => {
-  if (!id || !revision) return
-  if (lastRevision?.id === id && lastRevision.revision !== revision) reload.value++
-  lastRevision = { id, revision }
-}, { immediate: true })
-
-watch([activeMapId, reload], ([id], _, onCleanup) => {
+watch([activeMapId, reload, () => props.catalogRevision], ([id], _, onCleanup) => {
   gridResult.value = null
   cloudResult.value = null
   cursor.value = null

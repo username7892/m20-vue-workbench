@@ -22,8 +22,8 @@ before(async () => {
 after(async () => server?.close())
 
 const route = { id: 'R1', version: 2, name: '厂区', points: [{ x: 1, y: 2, yaw: 1000, mapId: 1 }] }
-const binding = { mapKey: 'A', routeId: route.id, routeVersion: route.version }
-const catalog = { activeId: 'A', maps: ['A', 'B'] }
+const binding = { mapKey: 'A', mapRevision: 'rev-A', routeId: route.id, routeVersion: route.version }
+const catalog = { activeId: 'A', revisions: { A: 'rev-A', B: 'rev-B' }, maps: ['A', 'B'] }
 const json = value => value === null ? new Response(null, { status: 204 }) : Response.json(value)
 
 async function fixture(t, configure = () => {}, onWrite = () => {}) {
@@ -37,8 +37,8 @@ async function fixture(t, configure = () => {}, onWrite = () => {}) {
   }
   const writes = []
   const data = {
-    '/api/system/health': { status: 'UP', controlEnabled: true },
-    '/api/robot/status': { reachable: true, stale: false, chargeState: 0, hardwareEmergencyStop: 0,
+    '/api/system/health': { time: new Date().toISOString(), status: 'UP', controlEnabled: true },
+    '/api/robot/status': { observedAt: new Date().toISOString(), reachable: true, stale: false, chargeState: 0, hardwareEmergencyStop: 0,
       localizationReady: true, navigationReady: true },
     '/api/tasks/active': null,
     '/api/map/available': [{ id: 'A', active: true }, { id: 'B', active: false }],
@@ -78,7 +78,7 @@ async function fixture(t, configure = () => {}, onWrite = () => {}) {
   })
   await store.refresh()
   function mount() {
-    const liveCatalog = reactive({ ...catalog })
+    const liveCatalog = reactive(structuredClone(catalog))
     const app = renderer.createApp({ ...picker, render: () => null }, {
       catalog: liveCatalog, catalogReadAt: Date.now(), catalogError: '', lastPatrol: null,
       odometry: null, refreshCatalog: async () => {},
@@ -93,7 +93,7 @@ async function fixture(t, configure = () => {}, onWrite = () => {}) {
 }
 
 test('only a single exact map and version binding makes a route executable', () => {
-  const eligible = records => routesForMap([route], records, 'A')
+  const eligible = records => routesForMap([route], records, 'A', 'rev-A')
   assert.deepEqual(eligible([binding]), [route])
   for (const candidate of [[], [{ ...binding, routeVersion: 1 }], [{ ...binding, mapKey: 'B' }],
     [binding, binding], [binding, { ...binding, mapKey: 'B' }]]) assert.deepEqual(eligible(candidate), [])
@@ -107,8 +107,8 @@ test('the editor can repair a stale binding without rewriting the route or repea
   editor.load(route)
   assert.equal(await editor.bindMap(), true, editor.state.error)
   assert.equal(await editor.bindMap(), true)
-  assert.deepEqual(writes, [['PUT', '/api/workbench/route-maps/R1', { mapKey: 'A', routeVersion: 2 }]])
-  assert.deepEqual(routesForMap(store.routes.data, store.routeMaps.data, 'A'), [route])
+  assert.deepEqual(writes, [['PUT', '/api/workbench/route-maps/R1', { mapKey: 'A', routeVersion: 2, mapRevision: 'rev-A' }]])
+  assert.deepEqual(routesForMap(store.routes.data, store.routeMaps.data, 'A', 'rev-A'), [route])
 })
 
 for (const returnToWorkbench of [false, true]) {
@@ -228,18 +228,18 @@ test('a saved V2 route with an unsuccessful map write remains editable and canno
   editor.load(old)
   assert.equal(await editor.save(), null)
   assert.equal(editor.state.draft.version, 2)
-  assert.equal(routesForMap(store.routes.data, store.routeMaps.data, 'A').length, 0)
+  assert.equal(routesForMap(store.routes.data, store.routeMaps.data, 'A', 'rev-A').length, 0)
   const restored = createConsoleStore({ mapControlsOnly: true })
   t.after(() => restored.stop())
   await restored.refresh()
-  assert.equal(routesForMap(restored.routes.data, restored.routeMaps.data, 'A').length, 0)
+  assert.equal(routesForMap(restored.routes.data, restored.routeMaps.data, 'A', 'rev-A').length, 0)
   assert.equal(data['/api/workbench/route-maps'][0].routeVersion, 1)
   reject = false
   const repair = createRouteEditor(restored, ref(catalog))
   repair.load(restored.routes.data[0])
   assert.equal(await repair.bindMap(), true, repair.state.error)
   assert.equal(writes.filter(([, path]) => path === '/api/routes/R1').length, 1)
-  assert.deepEqual(routesForMap(restored.routes.data, restored.routeMaps.data, 'A'), [route])
+  assert.deepEqual(routesForMap(restored.routes.data, restored.routeMaps.data, 'A', 'rev-A'), [route])
 })
 
 test('a lost map-switch response survives re-entry and requires concordant readings and manual release', async t => {
@@ -261,4 +261,140 @@ test('a lost map-switch response survives re-entry and requires concordant readi
   assert.equal(store.trackedMapSwitch(), '')
   assert.equal(switches.mapSwitchRequest.value, null)
   assert.equal(writes.length, 1)
+})
+
+test('missing or changed map revision blocks the old binding even under the same map key', async t => {
+  for (const revision of [null, undefined, '', ' ', 'rev-2']) {
+    assert.deepEqual(routesForMap([route], [binding], 'A', revision), [])
+    assert.deepEqual(routesForMap([route], [{ ...binding, mapRevision: revision }], 'A', 'rev-A'), [])
+  }
+  const { mount, writes } = await fixture(t)
+  const { vm, liveCatalog } = mount()
+  vm.patrol.selectPreflightRoute(route.id)
+  liveCatalog.revisions.A = 'rev-2'
+  assert.equal(vm.mapRoutes.length, 0)
+  assert.match(vm.routeStatus, /地图修订/)
+  await vm.patrol.start(route.id)
+  assert.deepEqual(writes, [])
+})
+
+for (const operation of ['start', 'resume']) {
+  test(operation + ' does not reuse confirmation when the map and binding both change revision', async t => {
+    const { mount, data, writes } = await fixture(t, initial => {
+      if (operation === 'resume') initial['/api/tasks/active'] = { id: 'T1', status: 'PAUSED', route }
+    })
+    const { vm, liveCatalog } = mount()
+    vm.patrol.selectPreflightRoute(route.id)
+    data['/api/workbench/route-maps'] = () => {
+      liveCatalog.revisions.A = 'rev-new'
+      return [{ ...binding, mapRevision: 'rev-new' }]
+    }
+    await (operation === 'start' ? vm.patrol.start(route.id) : vm.patrol.act('resume'))
+    assert.equal(liveCatalog.revisions.A, 'rev-new')
+    assert.match(vm.patrol.feedback, /地图/)
+    assert.deepEqual(writes, [])
+  })
+}
+
+test('a legacy route cannot acquire a current revision just by saving an edit', async t => {
+  const { store, writes } = await fixture(t, data => {
+    data['/api/workbench/route-maps'] = [{ ...binding, mapRevision: undefined }]
+  })
+  const editor = createRouteEditor(store, ref(catalog))
+  editor.load(route)
+  window.confirm = () => false
+  assert.equal(await editor.save(), null)
+  assert.deepEqual(writes, [])
+})
+
+test('a map replaced while saving points leaves the saved route unbound', async t => {
+  const live = ref(structuredClone(catalog))
+  const { store, writes } = await fixture(t, () => {}, path => {
+    if (path === '/api/routes/R1') {
+      live.value.revisions.A = 'rev-B'
+      return json({ ...route, version: 3 })
+    }
+  })
+  const editor = createRouteEditor(store, live)
+  editor.load(route)
+  assert.equal(await editor.save(), null)
+  assert.deepEqual(writes.map(write => write[1]), ['/api/routes/R1'])
+  assert.match(editor.state.error, /地图修订/)
+})
+
+test('stale=false never renews an old source, including after refresh and while polling is stalled', async t => {
+  const { store, data, mount, writes } = await fixture(t)
+  const { vm } = mount()
+  vm.patrol.selectPreflightRoute(route.id)
+  assert.equal(vm.patrol.preflight, null)
+  const health = data['/api/system/health']
+  const robot = data['/api/robot/status']
+  const old = '2024-06-17T21:49:43.843516629Z'
+  for (const [sample, field, value, expected] of [
+    [health, 'time', old, /服务时间已过期/],
+    [robot, 'observedAt', old, /设备读数已过期/],
+    [robot, 'observedAt', undefined, /观测时间未提供/],
+    [health, 'time', '2026-02-30T12:00:00Z', /格式无效/],
+    [health, 'time', new Date(Date.now() + 60000).toISOString(), /晚于接收/],
+    [robot, 'observedAt', new Date(Date.now() + 60000).toISOString(), /晚于接收/],
+    [health, 'epochMillis', 1, /时间戳不一致/],
+  ]) {
+    const saved = sample[field]
+    sample[field] = value
+    await store.refreshFresh()
+    await store.refreshFresh()
+    assert.match(vm.patrol.preflight.reason, expected)
+    await vm.patrol.start(route.id)
+    await store.launch(route.id, 'PATROL', true)
+    assert.match(store.operationError, expected)
+    assert.deepEqual(writes, [])
+    sample[field] = saved
+  }
+  await store.refreshFresh()
+  assert.equal(vm.patrol.preflight, null)
+  const now = Date.now()
+  t.mock.method(Date, 'now', () => now + 15000)
+  store.now = Date.now()
+  assert.match(vm.patrol.preflight.reason, /页面未及时更新/)
+  await store.softStop()
+  assert.deepEqual(writes, [['POST', '/api/robot/actions', { action: 'SOFT_STOP' }]])
+})
+
+test('start and resume reject a stale observation returned after operator confirmation', async t => {
+  const { store, data, mount, writes } = await fixture(t)
+  const { vm } = mount()
+  vm.patrol.selectPreflightRoute(route.id)
+  assert.equal(vm.patrol.preflight, null)
+  const robot = data['/api/robot/status']
+  robot.observedAt = '2024-06-17T21:49:43.843Z'
+  await vm.patrol.start(route.id)
+  assert.match(vm.patrol.feedback, /过期/)
+  robot.observedAt = new Date().toISOString()
+  data['/api/tasks/active'] = { id: 'paused', status: 'PAUSED', route }
+  await store.refreshFresh()
+  assert.equal(vm.patrol.actionBlock('resume'), '')
+  robot.observedAt = '2024-06-17T21:49:43.843Z'
+  await vm.patrol.act('resume')
+  assert.match(vm.patrol.actionBlock('resume'), /过期/)
+  await store.act('paused', 'resume')
+  assert.match(store.operationError, /过期/)
+  assert.deepEqual(writes, [])
+})
+
+test('charging and unsupported manual approval block a launch even with a verified map binding', async t => {
+  const { store, writes } = await fixture(t)
+  const { chargingBlock, routeFeatureBlock } = await server.ssrLoadModule('/src/m20-console/patrolReadiness.ts')
+  assert.match(chargingBlock(2), /正在充电/)
+  assert.equal(chargingBlock(0), '')
+  assert.ok(chargingBlock(null))
+  assert.match(routeFeatureBlock({points:[{pointTask:{action:'CHARGE'}}]}, false), /回充/)
+  const options = { mapKey:'A', routeVersion:2, mapRevision:'rev-A' }
+  store.robot.accept({...store.robot.data,chargeState:2})
+  await store.launch('R1','PATROL',true,true,options)
+  assert.match(store.operationError,/正在充电/)
+  store.robot.accept({...store.robot.data,chargeState:0})
+  store.routes.accept([{...route,points:[{...route.points[0],pointTask:{manualApproval:true}}]}])
+  await store.launch('R1','PATROL',true,true,options)
+  assert.match(store.operationError,/人工确认/)
+  assert.deepEqual(writes,[])
 })

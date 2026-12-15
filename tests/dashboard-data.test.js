@@ -9,7 +9,7 @@ const built = await build({
 })
 const code = built[0].output.find(item => item.type === 'chunk').code
 const { readDashboard, taskSummary, shanghaiToday, rangeError, daysBefore, canOpenReport, reportHref, recordStatus,
-  hasDetectionStats, statusText } =
+  hasDetectionStats, statusText, recordTimeIssue, sourceBreakdown } =
   await import('data:text/javascript;base64,' + Buffer.from(code).toString('base64'))
 
 const from = '2025-12-31', to = '2026-01-01'
@@ -225,4 +225,25 @@ test('only the explicit proxy error means unconfigured; transport, malformed res
   const cancelled = new AbortController()
   cancelled.abort()
   await assert.rejects(read(cancelled.signal.reason, 0, cancelled.signal), { name: 'AbortError' })
+})
+
+test('record clock warnings keep original timestamps and never infer an offset for an old task', () => {
+  const task = Object.freeze({ createdAt: '2024-06-18T07:15:31.046288Z', finishedAt: '2024-06-18T07:30:26.896114Z' })
+  assert.equal(recordTimeIssue(task, '2024-06-17T21:49:47.099283714Z'), '创建晚于统计生成')
+  assert.equal(recordTimeIssue(task, '2024-06-18T15:16:00+08:00'), '结束晚于统计生成')
+  assert.equal(recordTimeIssue(task, '2026-12-15T11:12:00+08:00'), '')
+  assert.equal(recordTimeIssue({ ...task, finishedAt: '2024-06-17T21:00:00Z' }, null), '结束早于创建')
+})
+
+test('unknown source stays unverified, demo IDs cannot contribute to real successes', async t => {
+  const data = sample(4)
+  const items = data.tasks.items
+  items[0].source = 'REAL'
+  items[1].source = 'REAL'
+  items[1].id = 'demo-01'
+  items[2].source = 'DEMO'
+  items[3].source = 'UNRECOGNIZED'
+  for (const row of items) row.status = 'SUCCEEDED'
+  const result = await fixture(t)(data)
+  assert.equal(sourceBreakdown(result.tasks.items), '实机 1（成功 1） · 演示 2（成功 2） · 来源待核实 1（成功 1）')
 })

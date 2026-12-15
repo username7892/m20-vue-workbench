@@ -583,7 +583,8 @@ h1, h2, p { margin: 0; }
 
 /* Shared live controls also render outside the business-page theme. */
 .legacy-unavailable { color: var(--muted); font-size: .74rem; line-height: 1.5; }
-.control-dock { align-content: start; grid-auto-rows: max-content; }
+.control-dock { align-content: start; grid-auto-rows: max-content; grid-template-columns: minmax(0, 1fr); min-width: 0; overflow-wrap: anywhere; }
+.control-dock > * { min-width: 0; max-width: 100%; }
 .control-dock .review-operation { justify-content: center; min-height: 34px; }
 .app-header .quick-stop { font-size: .8rem; }
 .app-header .system-controls:has(.quick-stop) { flex-shrink: 0; }

@@ -13,7 +13,7 @@ test('execution forms use exact bindings, verify after confirmation and preserve
     matchMedia: () => new EventTarget(), history: { pushState: update, replaceState: update },
   })
   const route = { id: 'R1', name: '试验路线', version: 2, points: [{ x: 1, y: 0, yaw: 1000, sequence: 0, mapId: 7 }] }
-  const binding = { routeId: 'R1', routeVersion: 2, mapKey: 'M1' }
+  const binding = { routeId: 'R1', routeVersion: 2, mapKey: 'M1', mapRevision: 'rev-1' }
   const dock = {
     chargingPose: { x: 0, y: 0, yaw: 0 }, confirmedPose: { x: 1, y: 0, z: 0, yaw: 0, mapId: 7 },
     approachPose: null, generation: 3, chargingGeneration: 3, approachGeneration: 3,
@@ -23,10 +23,10 @@ test('execution forms use exact bindings, verify after confirmation and preserve
   const reads = {
     '/api/routes': [route],
     '/api/workbench/route-maps': [binding],
-    '/api/workbench/maps': { activeId: 'M1', maps: ['M1', 'M2'] },
+    '/api/workbench/maps': { activeId: 'M1', revisions: { M1: 'rev-1', M2: 'rev-2' }, maps: ['M1', 'M2'] },
     '/api/map/available': [{ id: 'M1', selected: true, active: true }, { id: 'M2', active: false, selected: false }],
-    '/api/system/health': { status: 'UP', controlEnabled: true },
-    '/api/robot/status': { reachable: true, stale: false, hardwareEmergencyStop: 0, chargeState: 0, localizationReady: true, navigationReady: true },
+    '/api/system/health': { time: new Date().toISOString(), status: 'UP', controlEnabled: true },
+    '/api/robot/status': { observedAt: new Date().toISOString(), reachable: true, stale: false, hardwareEmergencyStop: 0, chargeState: 0, localizationReady: true, navigationReady: true },
     '/api/internal/session': { mapping: false },
     '/api/patrol/schedule': schedule,
     '/api/dock-coordinates?mapId=7': { coordinates: dock, savedApproach: null },
@@ -124,6 +124,32 @@ test('execution forms use exact bindings, verify after confirmation and preserve
   await settle()
   assert.equal(location.searchParams.get('route'), 'R1')
   assert.equal(find('route-select').props.value, 'R1')
+
+  // Fresh HTTP responses cannot bless a cached device measurement.
+  await check('site-confirm')
+  reads['/api/robot/status'].observedAt = '2024-06-17T21:49:43.843Z'
+  find('start-task').props.onClick()
+  await settle()
+  assert.equal(writes.length, 0)
+  assert.ok(find('start-task').props.disabled)
+  assert.match(content(root), /设备读数已过期/)
+  reads['/api/robot/status'].observedAt = new Date().toISOString()
+  flatten(root).find(n => n.tagName === 'BUTTON' && content(n) === '刷新状态').props.onClick({})
+  await settle()
+
+  // Same key and route version, different map assets. Neither entry may reuse the old approval.
+  await check('site-confirm')
+  reads['/api/workbench/maps'].revisions.M1 = 'replacement'
+  find('start-task').props.onClick()
+  await settle()
+  assert.ok(find('start-task').props.disabled)
+  await open('panel=schedule')
+  assert.ok(find('schedule-save').props.disabled && find('schedule-enable').props.disabled)
+  assert.equal(writes.length, 0)
+  reads['/api/workbench/maps'].revisions.M1 = 'rev-1'
+  flatten(root).find(n => n.tagName === 'BUTTON' && content(n) === '刷新状态').props.onClick({})
+  await settle()
+  await open('route=R1')
 
   // A binding change during a launch cancels the confirmed request.
   await check('site-confirm')

@@ -12,5 +12,5 @@ cd "$source_dir"
 npm ci --no-audit --no-fund
 npm run build
 npm prune --omit=dev --no-audit --no-fund
-tar -czf "$output" .dockerignore Dockerfile compose.yaml package.json localMapsPlugin.js server node_modules dist
+tar -czf "$output" .dockerignore Dockerfile compose.yaml package.json localMapsPlugin.js server src/shared node_modules dist
 printf '%s\n' "$output"

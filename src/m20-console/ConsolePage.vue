@@ -104,7 +104,7 @@ onBeforeUnmount(() => { editor.state.adding = false })
           @open-map="focusMap" @mapping="emit('navigate', 'workbench', { tab: 'mapping' })" @workbench="emit('navigate', 'workbench')" />
         <RouteEditor v-else-if="panel === 'routes'" :map-catalog-error="mapCatalogError"
           @pick="focusMap" @saved="id => selected = id" />
-        <SchedulePanel v-else-if="panel === 'schedule'" :active-map-key="catalog?.activeId"
+        <SchedulePanel v-else-if="panel === 'schedule'" :active-map-key="catalog?.activeId" :revisions="catalog?.revisions"
           :catalog-read-at="catalogReadAt" :refresh-catalog="refreshCatalog" :conflict="conflict" />
         <TaskExecution v-else :key="taskKey" :catalog="catalog" :catalog-error="mapCatalogError"
           :catalog-read-at="catalogReadAt" :refresh-catalog="refreshCatalog" :conflict="conflict"

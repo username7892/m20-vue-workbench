@@ -1,3 +1,4 @@
+import { configConflicts } from '../shared/routeChecks.js'
 import type { Point,PointTask,Route } from './types'
 export const taskDefaults=():PointTask=>({action:'NONE',light:'BOTH',flashMode:'DURATION',durationMs:3000,blinkCount:3,intervalMs:500,waitMs:0,manualApproval:false,spinCircles:1,standoffMeters:1.5,arrivalAction:'FLASH',targetMode:'BOTH',approachSpeed:null})
 export const pointDefaults=(sequence:number):Point=>({sequence,x:0,y:0,z:0,yaw:1000,mapId:0,pointInfo:1,gait:0x3002,speed:1,manner:0,obstacleMode:0,navigationMode:1,mode:'FLAT',stairAngleDeg:30,stairDirection:'UP',stairRiseM:.18,pointTask:taskDefaults()})
@@ -21,7 +22,7 @@ export function isAutonomousRoute(route:Route) {
     &&(!route.personInterruption||((route.personInterruption.targetMode??'OFF')==='OFF'&&(route.personInterruption.approachSpeed??1)===1))
 }
 export function routeIssues(route:Route):string[] {
-  const issues:string[]=[]
+  const issues:string[]=configConflicts(route.points)
   if(!route.name.trim())issues.push('请填写路线名称')
   if(!route.points.length)issues.push('路线至少需要一个点')
   route.points.forEach((p,i)=>{
@@ -32,7 +33,6 @@ export function routeIssues(route:Route):string[] {
     if(![0,1,2].includes(p.speed??1))add('速度只能选择0/1/2档')
     if(![0x3002,0x3003].includes(p.gait??0x3002))add('步态不受支持')
     if(![0,1].includes(p.manner??0)||![0,1].includes(p.obstacleMode??0)||![0,1].includes(p.navigationMode??1))add('姿态、避障或导航方式无效')
-    if(p.navigationMode===1&&(p.mode==='STAIR'||p.gait===0x3003||p.speed!==1))add('自主导航仅允许平地低速，楼梯或其他速度请明确选择直线导航')
     if(p.yaw!==1000&&Math.abs(p.yaw)>Math.PI)add('朝向须为自动或-180°～180°')
     if(!['FLAT','STAIR'].includes(p.mode??'FLAT'))add('地形模式不受支持')
     if(!Number.isFinite(p.stairAngleDeg??30)||(p.stairAngleDeg??30)<=0||(p.stairAngleDeg??30)>=90||!Number.isFinite(p.stairRiseM??.18)||(p.stairRiseM??.18)<=0)add('楼梯角度需在0～90°之间、台阶高度须大于0')

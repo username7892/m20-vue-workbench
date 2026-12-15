@@ -67,16 +67,16 @@ export function requestPath(url) {
   return segments.join('/')
 }
 
-function responseLocation(value, upstream, scope) {
+function responseLocation(value, upstream, scope, requestUrl) {
   try {
-    const url = new URL(value, upstream)
+    const url = new URL(value, new URL(scope.upstreamPathPrefix + requestUrl, upstream))
     if (url.origin === upstream.origin && url.pathname.startsWith(scope.upstreamPathPrefix + '/')) {
       return scope.pathPrefix + url.pathname.slice(scope.upstreamPathPrefix.length) + url.search + url.hash
     }
   } catch {
-    // Leave an unrecognized upstream header unchanged.
+    // Unknown targets must not take the browser outside the workbench.
   }
-  return value
+  return null
 }
 
 export function backendOrigin(value, envName = 'M20_BACKEND_URL') {
@@ -101,7 +101,8 @@ export function proxyRequest(req, res, upstream, platformToken, payload, scope =
   }
   if (platformToken && headers.authorization === 'Bearer ' + platformToken) delete headers.authorization
   const cookies = upstreamCookies(req.headers.cookie, scope.cookiePrefix)
-  if (cookies) headers.cookie = cookies
+  if (scope.anonymous) delete headers.authorization
+  else if (cookies) headers.cookie = cookies
   if (payload) {
     delete headers['content-encoding']
     headers['content-length'] = payload.length
@@ -110,11 +111,25 @@ export function proxyRequest(req, res, upstream, platformToken, payload, scope =
   const send = upstream.protocol === 'https:' ? httpsRequest : httpRequest
   const request = send(upstream, { method: req.method, path: scope.upstreamPathPrefix + req.url, headers }, response => {
     clearTimeout(timeout)
+    if (scope.onMissing && [204, 404].includes(response.statusCode)) {
+      response.on('error', () => {})
+      response.resume()
+      if (!res.destroyed) scope.onMissing(req, res)
+      return
+    }
     const responseHeaders = forwardHeaders(response.headers)
     for (const name of Object.keys(responseHeaders)) {
       if (name.startsWith('access-control-')) delete responseHeaders[name]
     }
-    if (responseHeaders.location) responseHeaders.location = responseLocation(responseHeaders.location, upstream, scope)
+    if (responseHeaders.location) {
+      const location = responseLocation(responseHeaders.location, upstream, scope, req.url)
+      if (!location) {
+        response.resume()
+        return res.status(502).json({ error: '上游返回了工作台范围以外的地址' })
+      }
+      responseHeaders.location = location
+    }
+    if (scope.anonymous) delete responseHeaders['set-cookie']
     if (responseHeaders['set-cookie']) responseHeaders['set-cookie'] = responseHeaders['set-cookie'].map(value => scopeCookie(value, scope))
 
     response.on('error', error => res.destroy(error))
@@ -127,7 +142,7 @@ export function proxyRequest(req, res, upstream, platformToken, payload, scope =
   const timeout = setTimeout(() => {
     timedOut = true
     request.destroy(new Error('M20 上游响应超时'))
-  }, upstreamHeaderTimeout)
+  }, scope.timeout ?? upstreamHeaderTimeout)
   timeout.unref()
 
   request.on('error', error => {
@@ -139,7 +154,7 @@ export function proxyRequest(req, res, upstream, platformToken, payload, scope =
     }
     res.status(timedOut ? 504 : 502).json({
       success: false,
-      error: timedOut ? 'M20 上游响应超时' : '无法连接 M20 后端'
+      error: scope.unavailable || (timedOut ? 'M20 上游响应超时' : '无法连接 M20 后端')
     })
   })
   req.on('error', error => request.destroy(error))

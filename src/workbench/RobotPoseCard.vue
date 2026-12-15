@@ -1,10 +1,12 @@
 <script setup>
 import { computed } from 'vue'
+import PoseDiagnostics from './PoseDiagnostics.vue'
 import { Radio } from 'lucide-vue-next'
 
 const props = defineProps({
   connected: Boolean,
   live: Boolean,
+  poseIssue: String,
   pose: { type: Object, default: null },
   speed: { type: Number, default: 0 },
 })
@@ -34,7 +36,8 @@ const positions = computed(() => [
     <dl v-if="connected" class="chassis-data">
       <div v-for="item in positions" :key="item.label"><dt>{{ item.label }}</dt><dd>{{ item.value }}</dd></div>
     </dl>
-    <p v-else class="chassis-empty">{{ live ? '等待 /ODOM 位姿数据' : '连接机器狗后显示遥测' }}</p>
+    <p v-else class="chassis-empty">{{ live ? (poseIssue || '等待 /ODOM 位姿数据') : '连接机器狗后显示遥测' }}</p>
+    <PoseDiagnostics v-if="live && connected" :pose="pose" />
   </section>
 </template>
 

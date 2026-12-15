@@ -2,29 +2,24 @@
 import { computed, inject, onBeforeUnmount, watch } from 'vue'
 import { Bot } from 'lucide-vue-next'
 import { consoleKey } from '../m20-console/store'
+import { telemetryIssue } from '../m20-console/deviceDiagnostics'
 import type { Robot } from '../m20-console/types'
 import RobotPoseCard from './RobotPoseCard.vue'
 import type { WorkbenchOdometry } from './useWorkbenchOdometry'
 
-defineProps<{ odometry: WorkbenchOdometry | null }>()
+defineProps<{ odometry: WorkbenchOdometry | null; poseIssue?: string }>()
 const emit = defineEmits<{ telemetry: [robot: Robot | null] }>()
 
 const store = inject(consoleKey)!
 const status = store.robot
 onBeforeUnmount(() => emit('telemetry', null))
-const expired = computed(() => store.now - status.updatedAt >= 15000)
-
-const onlineRobot = computed(() => {
-  const robot = status.data
-  return !status.stale && !expired.value && robot?.reachable && !robot.stale ? robot : null
-})
+const readingIssue = computed(() => telemetryIssue(store, store.now))
+const onlineRobot = computed(() => readingIssue.value ? null : status.data)
 watch(onlineRobot, robot => emit('telemetry', robot), { immediate: true })
 
 const connection = computed(() => {
-  if (status.loading) return '读取中'
-  if (status.error || !status.data) return '状态不可用'
-  if (status.data.stale || expired.value) return '状态过期'
-  return status.data.reachable ? '在线' : '离线'
+  if (status.loading || store.health.loading) return '读取中'
+  return readingIssue.value ? '状态待核对' : '在线'
 })
 
 const battery = computed(() => {
@@ -39,10 +34,11 @@ const charging = computed(() => onlineRobot.value ? chargingStates[onlineRobot.v
   <section class="panel live-robot" aria-label="M20 实机状态">
     <div class="live-heading">
       <h2><Bot :size="18" aria-hidden="true" />M20 实机状态</h2>
-      <span class="live-connection" role="status" :title="status.error || undefined">
+      <span class="live-connection" role="status" :title="readingIssue || undefined">
         <span class="light" :class="{ online: onlineRobot }" aria-hidden="true"></span>{{ connection }}
       </span>
     </div>
+    <p v-if="readingIssue" class="live-warning" role="status">{{ readingIssue }}</p>
     <dl class="live-values">
       <div><dt>电量</dt><dd>{{ battery }}</dd></div>
       <div><dt>定位</dt><dd :title="onlineRobot?.errorCode">{{ onlineRobot ? (onlineRobot.localizationReady ? '就绪' : '未就绪') : '—' }}</dd></div>
@@ -50,7 +46,7 @@ const charging = computed(() => onlineRobot.value ? chargingStates[onlineRobot.v
       <div><dt>充电</dt><dd>{{ charging }}</dd></div>
     </dl>
   </section>
-  <RobotPoseCard live :connected="Boolean(odometry)" :pose="odometry" />
+  <RobotPoseCard live :pose-issue="poseIssue" :connected="Boolean(odometry)" :pose="odometry" />
 </template>
 
 <style scoped>
@@ -60,6 +56,7 @@ const charging = computed(() => onlineRobot.value ? chargingStates[onlineRobot.v
 .live-heading h2 { font-size: .88rem; font-weight: 650; }
 .live-heading h2 svg { color: var(--accent); }
 .live-connection { color: var(--muted); font-size: .74rem; }
+.live-warning { margin: 6px 0; font-size: .76rem; overflow-wrap: anywhere; }
 .live-values { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; margin: 10px 0 0; }
 .live-values dt { color: var(--muted); font-size: .73rem; }
 .live-values dd { margin: 4px 0 0; font-size: .88rem; font-weight: 650; }

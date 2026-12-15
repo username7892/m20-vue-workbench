@@ -15,8 +15,8 @@ test('inspection filters, stale reads and per-route execution reasons', async t 
   const routes = ['A 区巡检', 'B 区巡检', '待核对'].map((name, i) => ({
     name, id: 'R' + (i + 1), version: 2, points: [{ x: 1, y: 0, yaw: 0, sequence: 0, mapId: 7 }],
   }))
-  const bindings = ['A', 'B'].map((mapKey, i) => ({ routeId: routes[i].id, routeVersion: 2, mapKey }))
-  const catalog = { activeId: 'A', maps: ['A', 'B'] }
+  const bindings = ['A', 'B'].map((mapKey, i) => ({ routeId: routes[i].id, routeVersion: 2, mapKey, mapRevision: 'rev-' + mapKey }))
+  const catalog = { activeId: 'A', revisions: { A: 'rev-A', B: 'rev-B' }, maps: ['A', 'B'] }
   const reads = {
     '/api/system/health': { status: 'UP' },
     '/api/workbench/maps/A/grid': { widthCells: 2, heightCells: 2, resolution: 1, pixels: 'AAAAAA==' },
@@ -105,11 +105,11 @@ test('inspection filters, stale reads and per-route execution reasons', async t 
   const expected = [' 巡检 ', 'pending', 'm20', 'A']
   await mount()
   await t.test('only pending is selected even when all rows are pending', async () => {
-    await click(stat('待执行'))
+    await click(stat('当前空闲'))
     await click('周期巡检')
     await click('返回任务列表')
-    assert.equal(stat('待执行').props['aria-pressed'], true)
-    assert.equal(content(stat('待执行')), '待执行3')
+    assert.equal(stat('当前空闲').props['aria-pressed'], true)
+    assert.equal(content(stat('当前空闲')), '当前空闲3')
     assert.deepEqual(values(), ['', 'pending', '', ''])
     const [, otherMap, missing] = rows()
     assert.equal(button('执行', otherMap).props.disabled, true)
@@ -130,7 +130,7 @@ test('inspection filters, stale reads and per-route execution reasons', async t 
       if (back === 'popstate') await history('view=tasks')
       else await click(back)
       assert.deepEqual(values(), expected, action)
-      assert.equal(content(stat('全部任务')), '全部任务1')
+      assert.equal(content(stat('全部路线')), '全部路线1')
       assert.match(content(root), /显示 1 \/ 3 项/)
       assert.equal(rows().length, 1)
     }
@@ -141,8 +141,11 @@ test('inspection filters, stale reads and per-route execution reasons', async t 
     await set('search', '配电房')
     await set('statusFilter', 'completed')
     await set('robotFilter', 'indoor')
+    await click('实机巡检任务')
+    assert.equal(location.search, '?view=simulation-tasks')
+    window.confirm = () => true
     for (let i = 0; i < 2; i++) {
-      await click('巡检任务')
+      await click('实机巡检任务')
       assert.deepEqual(values(), expected)
       await history('view=simulation-tasks')
       assert.deepEqual(values(), ['配电房', 'completed', 'indoor', undefined])
@@ -150,7 +153,8 @@ test('inspection filters, stale reads and per-route execution reasons', async t 
     }
     await click('清除筛选')
     assert.match(content(root), /显示 1 \/ 1 项/)
-    await click('巡检任务')
+    await click('实机巡检任务')
+    window.confirm = () => false
     assert.deepEqual(values(), expected)
   })
   await t.test('binding errors, stale versions and missing options recover without clearing the map', async () => {
@@ -158,7 +162,7 @@ test('inspection filters, stale reads and per-route execution reasons', async t 
     for (const bad of [[{ ...bindings[0], routeVersion: 1 }], [...bindings, bindings[0]]]) {
       reads[path] = bad
       await click('刷新列表')
-      assert.equal(content(stat('全部任务')), '全部任务0')
+      assert.equal(content(stat('全部路线')), '全部路线0')
       assert.match(content(root), /显示 0 \/ 3 项/)
     }
     delete reads[path]
@@ -194,22 +198,22 @@ test('inspection filters, stale reads and per-route execution reasons', async t 
     reads['/api/routes'] = routes
     delete reads['/api/tasks/active']
     await click('刷新列表')
-    assert.equal(content(stat('待执行')), '待执行—')
+    assert.equal(content(stat('当前空闲')), '当前空闲—')
     assert.doesNotMatch(content(root), /暂无巡检任务|没有符合条件/)
-    await click(stat('全部任务'))
+    await click(stat('全部路线'))
     assert.deepEqual(values(), [expected[0], 'all', 'm20', 'A'])
     assert.match(content(rows()[0]), /状态待核对/)
     assert.ok(button('执行').props.disabled)
     await click('清除筛选')
     reads['/api/tasks/active'] = null
     await click('刷新列表')
-    assert.equal(content(stat('待执行')), '待执行3')
+    assert.equal(content(stat('当前空闲')), '当前空闲3')
     reads['/api/tasks/active'] = { route: routes[0], status: 'RUNNING', completedPoints: 0 }
     await click('刷新列表')
-    assert.equal(content(stat('待执行')), '待执行2')
+    assert.equal(content(stat('当前空闲')), '当前空闲2')
     assert.equal(button('进度').props.disabled, false)
     await set('mapFilter', 'A')
-    await click(stat('待执行'))
+    await click(stat('当前空闲'))
     assert.match(content(root), /显示 0 \/ 3 项/)
     reads['/api/tasks/active'] = null
     await click('刷新列表')
@@ -217,8 +221,8 @@ test('inspection filters, stale reads and per-route execution reasons', async t 
   await t.test('unknown status and conflicting active maps block execution but preserve confirmed progress', async () => {
     reads['/api/tasks/active'] = { route: routes[0], status: 'UNRECOGNIZED' }
     await click('刷新列表')
-    assert.equal(content(stat('待执行')), '待执行—')
-    await click(stat('全部任务'))
+    assert.equal(content(stat('当前空闲')), '当前空闲—')
+    await click(stat('全部路线'))
     assert.match(content(rows()[0]), /状态待核对/)
     assert.ok(button('执行').props.disabled)
     reads['/api/workbench/maps'] = { ...catalog, activeId: 'B' }
@@ -284,6 +288,8 @@ test('inspection filters, stale reads and per-route execution reasons', async t 
     const result = Promise.withResolvers()
     writeResponse = () => result.promise
     await submit('上次提交')
+    assert.equal(routeName().props.disabled, true)
+    assert.equal(flatten(root).find(n => n.props.class === 'route-editor-form').props.inert, true)
     assert.deepEqual(writes, ['/api/routes/R1'])
     await history('view=tasks')
     assert.equal(routeName().value, '上次提交')
@@ -321,5 +327,31 @@ test('inspection filters, stale reads and per-route execution reasons', async t 
     await click('清除筛选')
     assert.doesNotMatch(content(root), /已保存，当前筛选下不可见/)
     assert.match(content(root), /仓库/)
+  })
+  await t.test('deleting the charging endpoint keeps the previous action and locks an uncertain save', async () => {
+    const point = routes[0].points[0]
+    routes[0].points = [{ ...point, pointTask: { action: 'SCAN_SEEK' } },
+      { ...point, sequence: 1, pointTask: { action: 'CHARGE' } }]
+    await click('刷新列表')
+    await click('编辑')
+    assert.match(content(root), /P1 搜查.*P2 回充/)
+    window.confirm = () => false
+    await click('删除 P2')
+    assert.ok(button('删除 P2'))
+    window.confirm = () => true
+    await click('删除 P2')
+    assert.equal(button('删除 P2'), undefined)
+    let submitted
+    writes.length = 0
+    writeResponse = (_, body) => {
+      submitted = body
+      throw new TypeError('response lost')
+    }
+    await submit('保留搜查')
+    assert.deepEqual(submitted.points.map(p => p.pointTask.action), ['SCAN_SEEK'])
+    assert.equal(button('保存巡检路线').props.disabled, true)
+    await click('读取对应服务器状态（不重发）')
+    assert.match(content(root), /服务器路线「仓库」/)
+    assert.deepEqual(writes, ['/api/routes/R1'])
   })
 })

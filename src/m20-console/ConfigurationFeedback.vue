@@ -10,6 +10,7 @@ const reading = ref(false)
 const data = ref<unknown>(null)
 const error = ref('')
 const checkedId = ref('')
+const routeSummary = ref('')
 watch(() => [operation.requestId, operation.uncertain], () => { data.value = null; error.value = '' })
 async function read() {
   if (operation.pending || reading.value) return
@@ -17,6 +18,7 @@ async function read() {
   reading.value = true
   error.value = ''
   data.value = null
+  routeSummary.value = ''
   try {
     let result: unknown
     if (scope === 'routes') {
@@ -29,6 +31,13 @@ async function read() {
       store.routes.accept(routes)
       store.routeMaps.invalidate()
       store.routeMaps.accept(bindings)
+      if (target.routeId) {
+        const route = routes.find(r => r.id === target.routeId)
+        const binding = bindings.find(b => b.routeId === target.routeId)
+        const saved = route ? '服务器路线「' + route.name + '」v' + route.version : '服务器未找到该路线'
+        const bound = binding ? '绑定 ' + binding.mapKey + ' v' + binding.routeVersion + ' · 修订 ' + (binding.mapRevision || '缺失') : '未绑定地图'
+        routeSummary.value = saved + ' · ' + bound
+      }
       result = target.routeId ? { route: routes.find(r => r.id === target.routeId) ?? null, bindings: bindings.filter(b => b.routeId === target.routeId) } : { routes, bindings }
     } else if (scope === 'schedule') {
       const value = await request<PatrolSchedule>('/api/patrol/schedule')
@@ -77,11 +86,12 @@ function release() {
     <span v-if="operation.target.mapKey">原地图 {{ operation.target.mapKey }}</span>
     <span v-if="operation.target.mapId != null">编号 {{ operation.target.mapId }}</span>
     <span v-if="operation.target.revision != null">原版本 {{ operation.target.revision }}</span>
-    <button :disabled="reading || store.busy" @click="read">读取对应服务器状态（不重发）</button>
+    <button type="button" :disabled="reading || store.busy" @click="read">读取对应服务器状态（不重发）</button>
+    <strong v-if="data && routeSummary">{{ routeSummary }}</strong>
     <details v-if="data" open>
       <summary>服务器只读结果，请核对</summary>
       <pre>{{ JSON.stringify(data, null, 2) }}</pre>
-      <button @click="release">已核对，解除保存等待</button>
+      <button type="button" @click="release">已核对，解除保存等待</button>
     </details>
     <span v-if="error">{{ error }}</span>
   </section>

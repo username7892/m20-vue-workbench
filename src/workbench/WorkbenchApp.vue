@@ -33,6 +33,7 @@ import { useLocalMapAssets } from './map/useLocalMapAssets.js'
 import { useWorkbenchSimulation } from './simulation.js'
 import InspectionTasks from './tasks/InspectionTasks.vue'
 import { useInspectionTasks } from './tasks/useInspectionTasks.js'
+import { poseProblem } from './poseWindow.js'
 import { useWorkbenchOdometry } from './useWorkbenchOdometry'
 import { useWorkbenchMapCatalog } from './useWorkbenchMapCatalog'
 
@@ -121,7 +122,13 @@ const liveRouteIds = ref(new globalThis.Map())
 const lastPatrol = shallowRef(null)
 const livePatrol = computed(() => currentMapPicker.value?.patrol)
 const activePatrolRoute = computed(() => liveRouteChoices.value.find(item => item.id === livePatrol.value?.active?.route?.id))
-const liveRoute = computed(() => activePatrolRoute.value ?? liveRouteChoices.value.find(item => item.id === liveRouteIds.value.get(mapCatalog.value?.activeId)))
+const liveRoute = computed(() => {
+  if (activePatrolRoute.value) return activePatrolRoute.value
+  const routes = liveRouteChoices.value
+  const id = liveRouteIds.value.get(mapCatalog.value?.activeId)
+  // A single bound route may be displayed, but never start it or replace an explicit choice.
+  return id === undefined && routes.length === 1 ? routes[0] : routes.find(item => item.id === id)
+})
 watch([livePatrol, () => liveRoute.value?.id], ([patrol, id]) => patrol?.selectPreflightRoute(id ?? ''), { immediate: true })
 const routeExecution = computed(() => {
   const run = livePatrol.value?.snapshot
@@ -145,13 +152,16 @@ function selectLiveRoute(id) {
     liveRouteIds.value.set(key, id)
   }
 }
-const mapScenePose = ref(null)
-watch([odometry, mapSwitching], ([pose, switching], [previous]) => {
-  if (switching) mapScenePose.value = null
+const sceneRevision = computed(() => mapCatalog.value?.revisions?.[mapCatalog.value.activeId])
+const poseIssue = computed(() => mapSwitching.value ? '切图中，等待新位姿'
+  : catalogError.value || poseProblem(odometry.value, mapCatalog.value))
+const mapScenePose = shallowRef(null)
+watch([odometry, poseIssue], ([pose, issue], [previous]) => {
+  if (issue) mapScenePose.value = null
   else if (pose !== previous) mapScenePose.value = pose
 })
-watch(() => odometry.value?.mapId, id => {
-  if (id && id !== mapCatalog.value?.activeId) void refreshMapCatalog()
+watch([() => odometry.value?.mapId, () => odometry.value?.mapRevision], ([id, revision]) => {
+  if (id && (id !== mapCatalog.value?.activeId || revision !== sceneRevision.value)) void refreshMapCatalog()
 })
 const simulationView = computed(() => activeSection.value === 'simulation')
 const simulationArea = computed(() => simulationView.value || activeSection.value === 'simulation-tasks')
@@ -283,10 +293,17 @@ const railGroups = [
     { id: 'settings', label: '系统配置', icon: SlidersHorizontal },
   ] },
 ]
+const fromSimulation = computed(() => simulationArea.value || (videoMonitor.value && locationState.value.returnView === 'simulation'))
+function railLabel(item) {
+  if (fromSimulation.value && item.id === 'tasks') return '实机巡检任务'
+  if (fromSimulation.value && item.id === 'workbench') return '实机工作台'
+  return item.label
+}
 const shortcuts = computed(() => [
-  { id: 'workbench', label: '巡检工作台', icon: ClipboardList },
+  { id: 'workbench', label: fromSimulation.value ? '仿真工作台' : '巡检工作台', icon: ClipboardList },
   { id: 'video', label: '视频监控', icon: Camera },
-  simulationView.value ? { id: 'manual', label: '仿真遥控', icon: Gamepad2 } : { id: 'current-map', label: '当前地图', icon: Map },
+  ...(simulationView.value ? [{ id: 'manual', label: '仿真遥控', icon: Gamepad2 }]
+    : fromSimulation.value ? [] : [{ id: 'current-map', label: '当前地图', icon: Map }]),
 ])
 
 const rasterLayers = ref({ plan: true, grid: true, scan: false, cloud: false, route: true, robot: true, target: true, clean: true })
@@ -509,10 +526,10 @@ function showDock(dock) {
 
 function activateShortcut(id) {
   if (id === 'video') {
-    navigateSection('video')
+    navigateSection('video', { returnView: fromSimulation.value ? 'simulation' : 'workbench' })
     return
   }
-  if (videoMonitor.value) navigateSection('workbench')
+  if (videoMonitor.value) navigateSection(locationState.value.returnView)
   shortcut.value = id
   if (id === 'current-map') {
     liveDeck.value?.openTab('navigation')
@@ -661,6 +678,8 @@ window.addEventListener('popstate', syncSection)
 onBeforeUnmount(() => window.removeEventListener('popstate', syncSection))
 
 function openRail(item) {
+  if (fromSimulation.value && ['tasks','workbench'].includes(item.id)
+    && !window.confirm('将离开仿真，进入'+railLabel(item)+'。确认切换到实机模式？')) return
   if (isDashboardView(item.id) && isDashboardView(activeSection.value)) {
     const { from, to } = locationState.value
     navigateSection(item.id, { from, to })
@@ -809,10 +828,10 @@ function setLayer(id, checked) {
           <div class="rail-group-label" aria-hidden="true">{{ group.label }}</div>
           <div class="rail-grid">
             <button v-for="item in group.items" :key="item.id" class="rail-entry" type="button"
-              :aria-label="item.id === 'simulation' && simulationStopped ? '仿真测试，模拟急停已触发' : item.label"
-              :title="item.label" :aria-current="item.id === railSection ? 'page' : undefined" @click="openRail(item)">
+              :aria-label="item.id === 'simulation' && simulationStopped ? '仿真测试，模拟急停已触发' : railLabel(item)"
+              :title="railLabel(item)" :aria-current="item.id === railSection ? 'page' : undefined" @click="openRail(item)">
               <component :is="item.icon" class="rail-entry-icon" :size="18" :stroke-width="1.75" aria-hidden="true" />
-              <span class="rail-entry-label" aria-hidden="true">{{ item.label }}</span>
+              <span class="rail-entry-label" aria-hidden="true">{{ railLabel(item) }}</span>
               <span v-if="item.id === 'simulation' && simulationStopped" class="simulation-badge" aria-hidden="true">{{ collapsed ? '' : '模拟急停' }}</span>
             </button>
           </div>
@@ -856,7 +875,7 @@ function setLayer(id, checked) {
             </article>
           </section>
 
-          <WorkbenchLiveScene v-if="realWorkbench" ref="liveScene" :mode="liveView" :pose="mapScenePose" :active-map-id="mapCatalog?.activeId ?? ''"
+          <WorkbenchLiveScene v-if="realWorkbench" ref="liveScene" :mode="liveView" :pose="mapScenePose" :catalog-revision="sceneRevision" :active-map-id="mapCatalog?.activeId ?? ''"
             :catalog-error="catalogError || (mapCatalog && !mapCatalog.activeId ? '106 尚未报告活动地图' : '')"
             :appearance="appearance" :cloud-style="cloudStyle" :changing-map="mapSwitching"
             :mapping="liveMapping" :mapping-name="currentMapPicker?.mappingControls?.name"
@@ -931,6 +950,7 @@ function setLayer(id, checked) {
             :mapping="liveMapping" :mapping-controls="currentMapPicker?.mappingControls" :pose-map-ready="livePickReady" :picking="livePicking" :candidate="liveCandidate"
             :relocation-status="relocationStatus" :relocation-block="liveRelocationBlock"
             :routes="liveRouteChoices" :route-id="liveRoute?.id ?? ''" :route-status="currentMapPicker?.routeStatus"
+            :review-route="currentMapPicker?.reviewRoute" @review-route="id => navigateSection('tasks', {editorId:id})"
             :patrol="livePatrol" :patrol-preflight="livePreflight"
             @route-change="selectLiveRoute" @configure-routes="openLiveTaskPage(true)"
             @start-route="startLivePatrol" @live-tab="onLiveTab" @review-operation="reviewOperation"
@@ -952,7 +972,7 @@ function setLayer(id, checked) {
               <div ref="recordingDestination" style="display: contents"></div>
             </template>
           </ControlDeck>
-          <WorkbenchRobotStatus v-if="realWorkbench" :odometry="odometry" @telemetry="realRobot = $event" />
+          <WorkbenchRobotStatus v-if="realWorkbench" :odometry="mapScenePose" :pose-issue="poseIssue" @telemetry="realRobot = $event" />
           <div v-show="simulationView" class="instrument-column">
           <ControlDeck ref="deck" :maps="maps" :map-id="mapId" :route-id="routeId" :routes="routes" :connected="connected"
             :archive-preview="Boolean(map.archived)" :pose-map-ready="poseMapReady"

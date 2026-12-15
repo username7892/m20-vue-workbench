@@ -14,7 +14,8 @@ test('检测与自动扫描只应用已核对的草稿，预览不写入', async
   const path = '/api/detections/armed'
   const automatic = '/api/rfid/auto-scan'
   const reads = {
-    '/api/system/health': {status:'UP',controlEnabled:true}, '/api/robot/status': {reachable:true,stale:false},
+    '/api/system/health': {status:'UP',controlEnabled:true}, '/api/robot/status': {reachable:true,stale:false,chargeState:0},
+    '/api/m20-detection/source': { camera:'front', current:'front' },
     '/api/tasks/active': null, '/api/detections': {enabled:false,items:[]}, '/api/system/video': {},
     '/api/rfid/status': {online:false,status:'WAITING',tags:[]}, '/api/rfid/scans/current': {online:true,job:null},
     [path]: {
@@ -165,6 +166,23 @@ test('检测与自动扫描只应用已核对的草稿，预览不写入', async
     await click('返回检测设置')
     assert.deepEqual(writes, [])
     delete reads['/api/detections'].webrtcUrls
+  })
+
+  await t.test('充电或预览服务离线时不申请识别租约', async () => {
+    const previous = leases.length
+    reads['/api/detections'].webrtcUrls = { front: '/media/camera-front-detected/' }
+    for (const charging of [true,false]) {
+      reads['/api/robot/status'].chargeState = charging ? 2 : 0
+      if (!charging) delete reads['/api/m20-detection/source']
+      await open('video&focus=detection')
+      byId('video-select-1').props.onChange({ target: { value: 'detected:front' } })
+      await settle()
+      assert.match(content(byId('preview-issue')), charging ? /充电/ : /Jetson/)
+      assert.equal(leases.length, previous)
+      await click('返回检测设置')
+    }
+    delete reads['/api/detections'].webrtcUrls
+    reads['/api/m20-detection/source'] = { camera:'front', current:'front' }
   })
 
   await t.test('应用前远端修改提示合并，只写四项，检测可用性不参与修改计数', async () => {

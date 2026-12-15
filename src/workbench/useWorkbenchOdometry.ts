@@ -1,3 +1,4 @@
+import { poseExpiryMs } from './poseWindow.js'
 import { shallowRef, watch, type Ref } from 'vue'
 
 export interface WorkbenchOdometry {
@@ -26,14 +27,15 @@ export function useWorkbenchOdometry(enabled: Ref<boolean>) {
     stream.onmessage = event => {
       try {
         const sample: WorkbenchOdometry = JSON.parse(event.data)
-        if (![sample.x, sample.y, sample.z, sample.yaw, sample.roll, sample.pitch].every(Number.isFinite)) return
+        if (![sample.x, sample.y, sample.z, sample.yaw, sample.roll, sample.pitch].every(Number.isFinite)) return clear()
         clearTimeout(expiry)
         odometry.value = { ...sample, receivedAt: Date.now() }
-        expiry = setTimeout(clear, 2500)
-      } catch { /* Wait for the next complete sample. */ }
+        expiry = setTimeout(clear, poseExpiryMs)
+      } catch { clear() }
     }
     stream.onerror = clear
     onCleanup(() => {
+      stream.onmessage = stream.onerror = null
       stream.close()
       clear()
     })

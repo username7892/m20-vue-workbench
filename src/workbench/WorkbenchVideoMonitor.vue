@@ -36,6 +36,8 @@ const profileRoutes: VideoRoute[] = ['local', 'server']
 
 const video = reactive(createResource<Video>())
 const detections = reactive(createResource<DetectionStreams>())
+const cameraStatus = reactive(createResource<{ chargeState: number; reachable: boolean; stale: boolean }>())
+const previewControl = reactive(createResource<{ camera?: string; current?: string }>())
 const controller = new AbortController()
 
 async function loadSources<T>(resource: Resource<T>, path: string) {
@@ -51,6 +53,8 @@ const poller = createPoller(async () => {
   await Promise.all([
     loadSources(video, '/api/system/video'),
     loadSources(detections, '/api/detections'),
+    loadSources(cameraStatus, '/api/robot/status'),
+    loadSources(previewControl, '/api/m20-detection/source'),
   ])
 }, 15000)
 onMounted(() => poller.start())
@@ -67,6 +71,22 @@ const visiblePanes = computed(() => (props.detectionPreview
   ...slot,
   source: sources.value.find(source => source.id === slot.sourceId),
 })))
+
+function previewIssue(source?: WorkbenchVideoSource) {
+  if (source?.group !== 'detections' || source.profileSourceId || !source.id.startsWith('detected:')) return ''
+  const robot = cameraStatus.data
+  const front = source.id === 'detected:front'
+  const issues = []
+  if (cameraStatus.stale || !robot?.reachable || robot.stale !== false) issues.push('机器狗状态待核实')
+  else if (robot.chargeState === 2) issues.push('机器狗正在充电，识别暂停')
+  if (front && (previewControl.stale || !previewControl.data)) {
+    issues.push(previewControl.loading ? '正在核对检测源' : '检测预览服务不可用，请检查 Jetson 连接')
+  } else if (front && !previewControl.data?.camera && !previewControl.data?.current) {
+    issues.push('检测源返回的相机信息不完整')
+  }
+  if (!front && detections.data?.detectorReady?.rear === false) issues.push('后摄识别流未就绪')
+  return issues.join('。')
+}
 
 const sourceNotice = computed(() => {
   if (props.detectionPreview) {
@@ -228,7 +248,11 @@ function saveSettings() {
           </select>
         </label>
         <div class="monitor-player">
-          <VideoPlayer v-if="pane.sourceId && (!detectionPreview || previewOptions.some(s => s.id === pane.sourceId))" :source="workbenchPlaybackSource(pane.source)" :window-id="index + 1"
+          <div v-if="previewIssue(pane.source)" class="monitor-empty" role="status" data-testid="preview-issue">
+            <p>{{ previewIssue(pane.source) }}</p>
+            <small>页面会自动复查。可在视频监控中查看原始画面。</small>
+          </div>
+          <VideoPlayer v-else-if="pane.sourceId && (!detectionPreview || previewOptions.some(s => s.id === pane.sourceId))" :source="workbenchPlaybackSource(pane.source)" :window-id="index + 1"
             :enabled="true" :stale="stale(pane.source)" />
           <div v-else class="monitor-empty">
             <VideoIcon :size="25" :stroke-width="1.5" aria-hidden="true" />
@@ -264,8 +288,8 @@ function saveSettings() {
         <label>
           <span>播放地址</span>
           <input v-model="draftUrl" data-testid="video-address" type="text" autocomplete="off" spellcheck="false"
-            :disabled="!settingsSource" :placeholder="defaultAddress || 'https://media.example/player'">
-          <small>{{ draftRoute === 'local' || defaultAddress ? '留空使用此线路的默认地址。' : '留空停用此服务器视频源。' }}</small>
+            :disabled="!settingsSource" :placeholder="defaultAddress || '/media/camera-front/'">
+          <small>{{ draftRoute === 'local' || defaultAddress ? '使用工作台同源地址，留空使用默认值。' : '使用工作台同源地址，留空停用此视频源。' }}</small>
         </label>
         <p v-if="formError" class="monitor-message monitor-error" role="alert">{{ formError }}</p>
         <div class="monitor-form-actions">

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { telemetryIssue } from './deviceDiagnostics'
 import { computed, inject, reactive, ref, shallowRef, useId, watch, onBeforeUnmount, onDeactivated, onUnmounted } from 'vue'
 import { consoleKey } from './store'
 import { clientToMap, mapSignature, pixelToWorld, poseFromDrag, validMap, fullViewport,zoomViewport,panViewport,type MapViewport,type MapPoint } from './mapPose'
@@ -36,7 +37,9 @@ const relocationReasonId=useId()
 const routeMapKey=computed(()=>props.routeMode && routeEditor?.hasMap.value ? routeEditor.state.mapKey : '')
 const routeMap=shallowRef<{ metadata: MapMetadata; url: string } | null>(null)
 const routeMapError=ref('')
-watch(routeMapKey, async (key, _, onCleanup) => {
+const routeRevision=computed(()=>routeEditor?.catalog.value?.revisions?.[routeMapKey.value] ?? '')
+watch([routeMapKey,routeRevision], async ([key,revision], _, onCleanup) => {
+  if (routeEditor && props.routeMode) routeEditor.preview.map=null
   routeMap.value=null
   routeMapError.value=''
   if(!key)return
@@ -58,6 +61,7 @@ watch(routeMapKey, async (key, _, onCleanup) => {
     }
     context.putImageData(image,0,0)
     routeMap.value={metadata,url:canvas.toDataURL('image/png')}
+    if(routeEditor) Object.assign(routeEditor.preview,{key,revision,map:grid})
   }catch(error){
     if(!controller.signal.aborted)routeMapError.value=error instanceof Error?error.message:String(error)
   }
@@ -249,8 +253,7 @@ const arrow=computed(()=>{
 })
 const robotPixel=computed(()=>{
   const robot=store.robot.data
-  if(!activeGrid.value||!map.value||store.robot.stale||!robot?.reachable||robot.stale||!robot.localizationReady
-    ||(props.now??store.now)-store.robot.updatedAt>=15000)return null
+  if(!activeGrid.value||!map.value||!robot?.localizationReady||telemetryIssue(store,props.now??store.now))return null
   return worldToPixel(map.value,robot.x,robot.y)
 })
 function currentPoseMap(){

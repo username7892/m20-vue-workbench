@@ -3,13 +3,38 @@ import type { PatrolSchedule } from './types'
 
 // A deployment declaration is a UI gate only. The backend remains responsible
 // for authorizing each request and serializing conflicting operations.
-const backendId = import.meta.env.VITE_M20_BACKEND_ID?.trim() || ''
-const deviceId = import.meta.env.VITE_M20_DEVICE_ID?.trim() || ''
-const declared = new Set<string>((import.meta.env.VITE_M20_VERIFIED || '').split(',').map((s: string) => s.trim()))
-const enabled = (feature: string) => Boolean(backendId && deviceId && declared.has(feature))
+const features = {
+  posture: '姿态操作', charge: '回桩充电', schedule: '周期计划写入',
+  diagnostics: '地图诊断', taskLogs: '任务日志', integration: '设备诊断',
+  playback: '回放', evidence: '证据归档',
+}
+
+function publicLabel(value?: string) {
+  const label = value?.trim() || ''
+  return /^[\w][\w.+-]{0,47}$/.test(label) && !/(token|secret|password|auth|epc|E0F$)/i.test(label) ? label : ''
+}
+
+export function deploymentInfo(backend?: string, device?: string, list = '', backendVersion?: string, deviceVersion?: string) {
+  const backendId = publicLabel(backend)
+  const deviceId = publicLabel(device)
+  const declared = new Set(list.split(',').map(s => s.trim()).filter(Boolean))
+  const missing = [!backendId && '后端标识', !deviceId && '设备标识'].filter(Boolean).join('和')
+  const enabled = (feature: string) => !missing && Object.hasOwn(features, feature) && declared.has(feature)
+  return {
+    backendId, deviceId, backendVersion: publicLabel(backendVersion), deviceVersion: publicLabel(deviceVersion),
+    missing, enabled,
+    unknown: [...declared].some(key => !Object.hasOwn(features, key)),
+    capabilities: Object.entries(features).map(([key, name]) => ({ key, name, enabled: enabled(key), declared: declared.has(key) })),
+  }
+}
+
+export const deployment = deploymentInfo(
+  import.meta.env.VITE_M20_BACKEND_ID, import.meta.env.VITE_M20_DEVICE_ID, import.meta.env.VITE_M20_VERIFIED,
+  import.meta.env.VITE_M20_BACKEND_VERSION, import.meta.env.VITE_M20_DEVICE_VERSION,
+)
 export const verified = Object.freeze({
-  backendId, deviceId, posture: enabled('posture'), charge: enabled('charge'),
-  schedule: enabled('schedule'),
+  backendId: deployment.backendId, deviceId: deployment.deviceId,
+  posture: deployment.enabled('posture'), charge: deployment.enabled('charge'), schedule: deployment.enabled('schedule'),
 })
 
 const legacyTargets = new Map([
@@ -18,7 +43,7 @@ const legacyTargets = new Map([
 ])
 export function legacyAvailable(path: string) {
   const feature = legacyTargets.get(path)
-  return !!feature && enabled(feature)
+  return !!feature && deployment.enabled(feature)
 }
 
 const states = new Set(['UNCONFIGURED', 'DISABLED', 'READY', 'STARTING', 'STOPPING', 'RUNNING', 'WAITING', 'WAITING_MANUAL', 'PAUSED'])

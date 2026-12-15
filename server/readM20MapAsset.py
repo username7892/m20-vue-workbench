@@ -127,6 +127,25 @@ def read_cloud(directory):
             sample_binary_cloud(source, size, sys.stdout.buffer)
 
 
+def map_revision(directory):
+    # Same order and identity as ODOM and live scan. ctime and inode catch
+    # replacements even when a copy preserves both size and mtime.
+    parts = []
+    for name in ('occ_grid.pgm', 'occ_grid.yaml', 'full_cloud.pcd'):
+        path = directory / name
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            if name != 'full_cloud.pcd':
+                return None
+            parts.append('-')
+            continue
+        if path.is_symlink() or not path.is_file() or not info.st_size:
+            return None
+        parts.append(f'{info.st_mtime_ns}:{info.st_size}:{info.st_ctime_ns}:{info.st_ino}')
+    return '.'.join(parts)
+
+
 def read_catalog(root):
     directories = sorted(path for path in root.iterdir()
                          if path.name != 'active' and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}', path.name)
@@ -135,7 +154,8 @@ def read_catalog(root):
                                  for name in ('occ_grid.pgm', 'occ_grid.yaml')))
     active = (root / 'active').resolve()
     print(json.dumps(dict(activeId=active.name if active in directories else None,
-                          maps=[path.name for path in directories])))
+                          maps=[path.name for path in directories],
+                          revisions={path.name: map_revision(path) for path in directories})))
 
 
 root = Path('/var/opt/robot/data/maps')

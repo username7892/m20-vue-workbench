@@ -64,14 +64,7 @@ function showResults() {
   results?.scrollIntoView({ block: 'nearest' })
 }
 const page = computed(() => Object.hasOwn(m20Sections, props.section) ? m20Sections[props.section] : m20Sections.overview)
-const gateway = computed(() => {
-  if (reviewPage.value) return gatewayStatus(store.health, displayNow.value ?? Date.now())
-  const online = !store.health.stale && store.health.data?.status === 'UP'
-  return {
-    online, label: store.health.loading ? '连接中' : online ? '服务已连接' : '服务未连接',
-    mode: online && store.health.data?.mode,
-  }
-})
+const gateway = computed(() => gatewayStatus(store.health, displayNow.value ?? store.now))
 onActivated(() => { active.value = true })
 onDeactivated(() => { active.value = false })
 function canLeave(target) {
@@ -95,6 +88,8 @@ defineExpose({ canLeave })
         </div>
         <button v-if="section === 'maps'" data-testid="map-refresh" :disabled="businessPage?.refreshingMaps"
           @click="businessPage?.refreshReadings()">刷新地图与状态</button>
+        <button v-else-if="section === 'tasks'" :disabled="store.refreshing || businessPage?.refreshingMaps"
+          @click="businessPage?.refreshReadings()">刷新状态</button>
         <button v-else-if="reviewPage" type="button" data-testid="device-refresh" :aria-busy="manualRefresh"
           :disabled="manualRefresh" @click="refreshDevices">{{ manualRefresh ? '正在刷新' : '刷新设备状态' }}</button>
         <button v-else :disabled="store.refreshing" @click="store.refresh()">{{ section === 'rfid' ? '刷新读卡状态' : '刷新状态' }}</button>

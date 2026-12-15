@@ -1,4 +1,5 @@
 import express from 'express'
+import { installWorkbenchAccess } from './m20WorkbenchAccess.js'
 import { execFile } from 'node:child_process'
 import { createM20CameraSnapshot } from './m20CameraSnapshot.js'
 import { createM20LiveScanStream } from './m20LiveScan.js'
@@ -11,6 +12,7 @@ import { createM20VideoRecording } from './m20VideoRecording.js'
 import { backendOrigin, createM20WorkspaceProxy, proxyRequest, requestPath } from './m20WorkspaceProxy.js'
 
 const routes = [
+  [/^\/(recognition-mode|detection-input|detection-execution|detections\/(diagnostics|recording)|rfid\/recording)$/, ['GET']],
   [/^\/(dashboard|system\/(health|video)|robot\/(status|charge)|stream)$/, ['GET']],
   [/^\/robot\/actions$/, ['POST']],
   [/^\/(map\/(available|metadata|image|point-cloud\/[^/]+)|internal\/session)$/, ['GET']],
@@ -49,10 +51,8 @@ const routes = [
 ]
 
 const consoleScope = { pathPrefix: '/api', upstreamPathPrefix: '/api', cookiePrefix: 'm20_console_' }
-const detectionScope = { pathPrefix: '/api/m20-detection', upstreamPathPrefix: '', cookiePrefix: 'm20_detection_' }
+const detectionScope = { pathPrefix: '/api/m20-detection', upstreamPathPrefix: '', cookiePrefix: 'm20_detection_', anonymous: true, timeout: 4500, unavailable: '检测源服务不可达，请核对 Jetson 网络及预览服务' }
 const detectionRoutes = [[/^\/preview$/, ['PUT']], [/^\/source$/, ['GET', 'POST']]]
-const legacyPages = new Set(['/', '/index.html', '/route-tasks.html', '/internal.html', '/evidence-files.html'])
-
 function failure(res, status, error) {
   return res.status(status).json({ success: false, error })
 }
@@ -92,34 +92,23 @@ function allowlistedProxy(upstream, scope, allowedPaths, unconfigured) {
 
 export function createM20ConsoleRouter(env = process.env) {
   const backend = backendOrigin(env.M20_BACKEND_URL || env.VITE_API_TARGET)
-  const legacyOrigin = backend && new URL(backend)
-  if (legacyOrigin && env.M20_LISTEN_HOST && ['127.0.0.1', 'localhost', '[::1]'].includes(legacyOrigin.hostname)) {
-    legacyOrigin.hostname = env.M20_LISTEN_HOST
-  }
   const detection = backendOrigin(env.M20_DETECTION_URL, 'M20_DETECTION_URL')
-  const lowlightMedia = backendOrigin(env.M20_LOWLIGHT_WEBRTC_ORIGIN, 'M20_LOWLIGHT_WEBRTC_ORIGIN')
   const router = express.Router({ caseSensitive: true })
   router.use('/api', requireSameOriginMutation)
-  if (lowlightMedia) {
-    const lowlight = {
-      id: 'lowlight',
-      name: '微光相机',
-      playerUrl: new URL('/camera-lowlight', lowlightMedia).href,
-    }
-    router.get('/api/system/video', async (req, res) => {
-      if (!backend) return res.json({ enabled: true, cameras: [lowlight] })
-      let video
-      try {
-        const response = await fetch(new URL('/api/system/video', backend), { signal: AbortSignal.timeout(5000) })
-        if (!response.ok) return failure(res, response.status, '设备视频源暂不可用')
-        video = await response.json()
-      } catch {
-        return failure(res, 502, '设备视频源暂不可用')
-      }
-      const cameras = video?.enabled && Array.isArray(video.cameras) ? video.cameras : []
-      return res.json({ ...video, enabled: true, cameras: [...cameras.filter(camera => camera.id !== lowlight.id), lowlight] })
-    })
-  }
+  router.use((_req, res, next) => {
+    res.set('Content-Security-Policy', "connect-src 'self'; frame-src 'self' blob:; media-src 'self' blob:; img-src 'self' data: blob:; object-src 'none'; base-uri 'self'; form-action 'self'")
+    next()
+  })
+  installWorkbenchAccess(router, env, backend, requireSameOriginMutation)
+  // GOS may only have the grid. Use the NOS file for the exact requested ID
+  // only on an explicit missing response, never on denials or network errors.
+  const xyz = createM20MapAsset(env, 'xyz')
+  router.get('/api/map/point-cloud/:id', (req, res, next) => {
+    if (!backend || !m20NosSshArgs(env)) return next()
+    const id = req.params.id
+    if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(id) || id === 'active') return failure(res, 400, '地图名称无效')
+    return proxyRequest(req, res, backend, '', undefined, { ...consoleScope, upstreamPathPrefix: '', onMissing: xyz })
+  })
   router.get('/api/workbench/odom', createM20OdometryStream(env))
   router.get('/api/workbench/scan', createM20LiveScanStream(env))
   const nos = m20NosSshArgs(env)
@@ -143,11 +132,5 @@ export function createM20ConsoleRouter(env = process.env) {
   router.use('/api/m20', createM20WorkspaceProxy(backend?.href))
   router.use('/api/m20-detection', allowlistedProxy(detection, detectionScope, detectionRoutes, '检测源控制服务未配置'))
   router.use('/api', allowlistedProxy(backend, consoleScope, routes, 'M20 后端未配置'))
-  router.use('/legacy-open', (req, res) => {
-    if (!legacyPages.has(req.url.split('?')[0])) return failure(res, 404, '旧控制台页面不存在')
-    if (req.method !== 'GET' && req.method !== 'HEAD') return failure(res, 405, '旧控制台链接仅支持访问网页')
-    if (!legacyOrigin) return failure(res, 503, 'M20 后端未配置，请设置 M20_BACKEND_URL')
-    return res.redirect(302, new URL(req.url, legacyOrigin).href)
-  })
   return router
 }

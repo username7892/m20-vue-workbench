@@ -11,6 +11,8 @@ async function storeFactory(features) {
     define: {
       'import.meta.env.VITE_M20_DEVICE_ID': '"isolated-m20"',
       'import.meta.env.VITE_M20_BACKEND_ID': '"isolated-api"',
+      'import.meta.env.VITE_M20_DEVICE_VERSION': '"unit-v2"',
+      'import.meta.env.VITE_M20_BACKEND_VERSION': '"0.1.0-SNAPSHOT"',
       'import.meta.env.VITE_M20_VERIFIED': JSON.stringify(features),
     },
   })
@@ -21,14 +23,14 @@ const createStore = await storeFactory('posture,charge,schedule')
 const unverifiedStore = await storeFactory('')
 const reply = value => value === null ? new Response(null, { status: 204 }) : Response.json(value)
 const route = { id: 'R', version: 2, points: [{ mapId: 5 }] }
-const binding = { routeId: 'R', routeVersion: 2, mapKey: 'A' }
-const options = { routeVersion: 2, mapKey: 'A', dockCoordinateRevision: 4 }
+const binding = { routeId: 'R', routeVersion: 2, mapKey: 'A', mapRevision: 'rev-A' }
+const options = { routeVersion: 2, mapKey: 'A', mapRevision: 'rev-A', dockCoordinateRevision: 4 }
 const dock = { mapKey: 'A', mapId: 5, revision: 4 }
 function fixture(t) {
   const storage = new Map(), requests = [], started = []
   const read = {
-    '/api/system/health': { status: 'UP', controlEnabled: true },
-    '/api/robot/status': { reachable: true, stale: false, localizationReady: true, navigationReady: true, hardwareEmergencyStop: 0, chargeState: 0 },
+    '/api/system/health': { time: new Date().toISOString(), status: 'UP', controlEnabled: true },
+    '/api/robot/status': { observedAt: new Date().toISOString(), reachable: true, stale: false, localizationReady: true, navigationReady: true, hardwareEmergencyStop: 0, chargeState: 0 },
     '/api/map/available': [{ id: 'A', active: true, selected: true }],
     '/api/internal/session': { mapping: false },
     '/api/patrol/schedule': { enabled: false, state: 'DISABLED' },
@@ -187,6 +189,8 @@ test('charge response loss retains original identity and payload across read-onl
   const receipt = JSON.parse(api.storage.get('m20-v2-pending-launch'))
   assert.equal(receipt.deviceId, 'isolated-m20')
   assert.equal(receipt.backendId, 'isolated-api')
+  assert.equal(receipt.deviceVersion, 'unit-v2')
+  assert.equal(receipt.backendVersion, '0.1.0-SNAPSHOT')
   assert.equal(receipt.dockMapId, 5)
   assert.equal(receipt.key, api.writes()[0].headers.get('Idempotency-Key'))
   assert.deepEqual(receipt.request, api.writes()[0].body)
@@ -223,11 +227,11 @@ test('binding readback must match the new version and be unique', async t => {
   await store.launch('R', 'PATROL', true, true, options)
   assert.equal(api.writes().length, 0)
   api.handle = e => e.method === 'PUT' ? reply(binding) : undefined
-  await assert.rejects(store.bindRouteMap(route, 'A'), /地图绑定尚未同步/)
+  await assert.rejects(store.bindRouteMap(route, 'A', 'rev-A'), /地图绑定尚未同步/)
   assert.ok(store.configuration.uncertain)
   assert.ok(store.confirmConfigurationRead(true))
   api.read['/api/workbench/route-maps'] = [binding]
-  await store.bindRouteMap(route, 'A')
+  await store.bindRouteMap(route, 'A', 'rev-A')
   store.routeMaps.accept([binding, binding])
   await store.launch('R', 'PATROL', true, true, options)
   assert.deepEqual(api.writes().map(e => e.method), ['PUT', 'PUT'])
@@ -304,4 +308,18 @@ test('unassociated conflict and legacy pending records never trigger a new launc
     assert.equal(api.storage.get(key), old)
     assert.equal(api.writes().length, 1)
   }
+})
+
+test('a different deployment version cannot clear an unresolved launch or resend it', async t => {
+  const api = fixture(t)
+  const key = 'm20-v2-pending-launch'
+  const old = { routeId: 'R', mode: 'PATROL', key: 'previous', backendId: 'isolated-api',
+    deviceId: 'isolated-m20', backendVersion: '0.1.0-SNAPSHOT', deviceVersion: 'unit-v1' }
+  api.storage.set(key, JSON.stringify(old))
+  const store = await api.open()
+  assert.equal(store.launchTargetChanged(), true)
+  assert.equal(await store.checkLaunch(old.key), null)
+  assert.equal(await store.dismissLaunch(old.key, true), false)
+  assert.equal(api.storage.get(key), JSON.stringify(old))
+  assert.deepEqual(api.writes(), [])
 })

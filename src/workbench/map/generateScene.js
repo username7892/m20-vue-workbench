@@ -14,21 +14,8 @@ export function mapToWorld(map, x, y) {
   return { x: (map.originX ?? 0) + x * cos - y * sin, y: (map.originY ?? 0) + x * sin + y * cos }
 }
 
-export function worldToMap(map, x, y) {
-  const angle = map.originYaw ?? 0
-  const cos = Math.cos(angle)
-  const sin = Math.sin(angle)
-  const dx = x - (map.originX ?? 0)
-  const dy = y - (map.originY ?? 0)
-  return { x: dx * cos + dy * sin, y: -dx * sin + dy * cos }
-}
-
-export function mapContainsPoint(map, point) {
-  if (!map || !Number.isFinite(point?.x) || !Number.isFinite(point?.y)) return false
-  const { x, y } = worldToMap(map, point.x, point.y)
-  const tolerance = 1e-7
-  return x >= -tolerance && y >= -tolerance && x <= map.width + tolerance && y <= map.height + tolerance
-}
+import { worldToMap } from '../../shared/routeChecks.js'
+export { worldToMap, mapContainsPoint } from '../../shared/routeChecks.js'
 
 function hitDistance(origin, dx, dy, shape) {
   const nearlyVertical = Math.abs(dx) <= 1e-7

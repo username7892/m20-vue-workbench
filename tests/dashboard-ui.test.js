@@ -404,4 +404,30 @@ test('dashboard navigation, query snapshots and recovery', async t => {
     assert.doesNotMatch(body(), /无权查看/)
     assert.deepEqual(writes, [])
   })
+  await t.test('task origins stay separate and daily alert links preserve the category on return', async () => {
+    respond = query => {
+      const d = sample(query, 4)
+      d.tasks.items.forEach((row, i) => {
+        row.id = 'demo-' + i
+        row.status = 'SUCCEEDED'
+      })
+      d.totals.succeeded = d.daily[0].succeeded = 4
+      d.totals.active = 0
+      d.totals.noHelmet = d.daily[0].noHelmet = 3
+      return Response.json(d)
+    }
+    await open(search('overview'))
+    assert.match(content(byId('source-count')), /实机 0（成功 0）.*演示 4（成功 4）/)
+    await click('metric-helmet')
+    assert.match(content(byId('alert-days')), /未戴头盔轨迹/)
+    const previous = location.search
+    await click('alert-records')
+    assert.equal(location.searchParams.get('view'), 'records')
+    assert.equal(location.searchParams.get('from'), end)
+    assert.equal(location.searchParams.get('to'), end)
+    await open(previous)
+    assert.equal(location.searchParams.get('metric'), 'helmet')
+    assert.ok(byId('alert-days'))
+    assert.deepEqual(writes, [])
+  })
 })

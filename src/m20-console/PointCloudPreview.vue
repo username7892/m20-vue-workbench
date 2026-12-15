@@ -17,6 +17,7 @@ const reload = ref(0)
 const phase = ref<CloudPhase>('idle')
 const message = ref('请选择地图')
 const count = ref(0)
+const source = ref('')
 const heightRange = ref('')
 const gridStep = ref('')
 const fullscreen = ref(false)
@@ -47,7 +48,9 @@ watch([() => props.mapId, reload], async ([mapId, refresh], _, onCleanup) => {
   try {
     const response = await fetch(`/api/map/point-cloud/${encodeURIComponent(mapId)}`, { signal, cache: 'no-store' })
     if (!valid()) return
-    if (response.status === 204 || response.status === 404) {
+    source.value = response.headers?.get('X-M20-Cloud-Source') === 'nos-pcd' ? 'NOS 地图文件' : 'GOS 点云'
+    if (response.status === 204 || response.status === 404 || response.status === 422) {
+      source.value = 'NOS 地图文件'
       xyz = (await readMapPointCloud(mapId, signal)).points
     } else {
       if (!response.ok) throw new Error(`HTTP ${response.status}`)
@@ -125,7 +128,7 @@ onBeforeUnmount(() => document.removeEventListener('fullscreenchange', syncFulls
       <div ref="viewport" class="cloud-viewport" :class="{ ready: count }"></div>
       <div v-if="message" class="cloud-status" role="status">{{ message }}</div>
       <div v-if="count" class="cloud-overlay">
-        <span>{{ gridStep }}</span>
+        <span>{{ source }} · {{ gridStep }}</span>
         <span class="point-count">{{ count.toLocaleString('zh-CN') }} 点</span>
       </div>
     </div>

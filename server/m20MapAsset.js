@@ -1,3 +1,4 @@
+import { previewXYZ } from './m20MapPreview.js'
 import { spawn } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { m20NosSshArgs } from './m20NosSsh.js'
@@ -56,6 +57,11 @@ export async function readM20MapCatalog(env, signal) {
   return JSON.parse(data.toString('utf8'))
 }
 
+export async function readBindingGrid(env, id, signal) {
+  const data = await readMapAsset(env, { id, mode: 'preview', asset: 'grid', signal })
+  return JSON.parse(data.toString('utf8'))
+}
+
 export function createM20MapAsset(env, asset) {
   return async (req, res) => {
     const controller = new AbortController()
@@ -65,9 +71,14 @@ export function createM20MapAsset(env, asset) {
       const data = await readMapAsset(env, {
         id: asset === 'catalog' ? '-' : req.params.id,
         mode: req.query.active === '1' ? 'active' : 'preview',
-        asset,
+        asset: asset === 'xyz' ? 'cloud' : asset,
         signal: controller.signal,
       })
+      if (asset === 'xyz') {
+        const xyz = previewXYZ(data)
+        if (!xyz) return res.status(422).json({ error: '点云格式不支持 XYZ 预览' })
+        return res.set({ 'X-M20-Cloud-Source': 'nos-pcd', 'Cache-Control': 'no-store' }).type('application/octet-stream').send(xyz)
+      }
       const type = asset === 'cloud' ? 'application/octet-stream' : 'application/json'
       res.set('Cache-Control', 'no-store').type(type).send(data)
     } catch (error) {
